@@ -26,6 +26,7 @@
                      ["../../src/cg/feature.mjs" :as feature]
                      ["../../src/cg/geo.mjs" :as geo]
                      ["../../src/cg/io.mjs" :as cio]
+                     ["../../src/cg/trace_js.mjs" :as trace]
                      ["node:fs" :as fs]
                      ["node:http" :as http]
                      ["node:path" :as node-path]
@@ -61,10 +62,15 @@
 (defn- nan-layer-url [base-url]
   (str/replace base-url "/FeatureServer/0" "/nan/FeatureServer/0"))
 
+#?(:cljs
+   (defn- gdal-layer-url [base-url]
+     (str/replace base-url "/FeatureServer/0" "/gdal/FeatureServer/0")))
+
 (defn- geoservices-body
   "The text of the fixture file `nm` for a request to `uri`. Under /nan/, page
    1 has a NaN value. JSON.parse rejects that page, and the json-c parser of
-   GDAL reads it. Under /b/, each NAME starts with b-."
+   GDAL reads it. Under /b/, each NAME starts with b-. Under /gdal/, a page
+   has a date field, so GDAL parses each page."
   [nm uri]
   (let [text #?(:clj (slurp (jio/file geoservices-dir nm))
                 :cljs (fs/readFileSync (node-path/join geoservices-dir nm) "utf8"))]
@@ -73,6 +79,9 @@
       (str/replace text "\"exceededTransferLimit\": true,"
                    "\"exceededTransferLimit\": true, \"maxScale\": NaN,")
       (str/includes? uri "/b/") (str/replace text "\"NAME\": \"" "\"NAME\": \"b-")
+      (str/includes? uri "/gdal/")
+      (str/replace text "\"fields\": ["
+                   "\"fields\": [ { \"name\": \"SEEN\", \"type\": \"esriFieldTypeDate\" },")
       :else text)))
 
 #?(:clj
@@ -201,6 +210,10 @@
 (defn- geojson-coords [g]
   (get (parse-json (cio/write-geojson g)) "coordinates"))
 
+#?(:cljs
+   (defn- events-of [events kind]
+     (filter #(= kind (:kind %)) events)))
+
 ;; On cljs a loader gives a Promise. Each test gives its checks to
 ;; cg.test-runner/after and returns the result. cljs.test in squint waits for
 ;; a Promise that a test returns.
@@ -275,6 +288,58 @@
       (fn [layer-url requests]
         (after (ds/load-gdal! (nan-layer-url layer-url) nil)
                #(check-paged-result! % requests))))))
+
+#?(:cljs
+   (deftest the-page-fetch-runs-as-a-flow
+     (with-geoservices-server
+       (fn [layer-url _]
+         (let [events   (atom [])
+               listener (trace/add-trace-listener (fn [e] (swap! events conj e)))]
+           (-> (ds/load-gdal! layer-url nil)
+               (after (fn [_]
+                        (let [start (first (events-of @events "flow-start"))
+                              [fetch-pid parse-pid] (:pids start)
+                              of-pid (fn [kind pid]
+                                       (filter #(= pid (:pid %)) (events-of @events kind)))]
+                          (is (str/ends-with? (str fetch-pid) "__fetch")
+                              "flow-start names the fetch")
+                          (is (str/ends-with? (str parse-pid) "__parse")
+                              "flow-start names the parse")
+                          (is (= 2 (count (of-pid "proc-complete" fetch-pid)))
+                              "one fetch event for each page")
+                          (is (= 3 (:done (last (of-pid "rows-progress" parse-pid))))
+                              "the rows of both pages")
+                          (is (seq (events-of @events "flow-complete")) "the flow completes"))))
+               (.finally (fn [] (trace/remove-trace-listener listener)))))))))
+
+#?(:cljs
+   (deftest a-fetch-in-a-def-counts-its-rows-on-the-card
+     (with-geoservices-server
+       (fn [layer-url _]
+         (let [events   (atom [])
+               listener (trace/add-trace-listener (fn [e] (swap! events conj e)))]
+           (trace/def-start! "parcels")
+           (-> (ds/load-gdal! layer-url nil)
+               (after (fn [_]
+                        (trace/def-end!)
+                        (is (= [2 3] (mapv :done (filter #(= "binding-parcels" (:pid %))
+                                                         (events-of @events "def-progress"))))
+                            "the card of the def counts the rows of each page")))
+               (.finally (fn [] (trace/remove-trace-listener listener)))))))))
+
+;; A server that ignores resultOffset gives page 1 for each request. GDAL
+;; parses each page under /gdal/, so the parse of the repeated page takes
+;; longer than the fetch of the page after it.
+#?(:cljs
+   (deftest a-repeated-first-page-stops-the-fetch
+     (with-geoservices-server
+       (fn [uri] (if (str/includes? uri "/query") "page1.json" "layer.json"))
+       (fn [layer-url requests]
+         (after (ds/load-gdal! (gdal-layer-url layer-url) nil)
+                (fn [d]
+                  (is (= 2 (ds/row-count d)) "the repeated page adds no rows")
+                  (is (< (count (filter #(str/includes? (:uri %) "/query") @requests)) 5)
+                      "the fetch stops after the repeated page")))))))
 
 #?(:cljs
    (deftest a-404-page-rejects-the-load

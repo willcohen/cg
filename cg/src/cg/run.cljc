@@ -21,6 +21,7 @@
             #?(:clj [net.willcohen.proj.handler :as proj-handler])
             #?(:clj [cg.pool :as cg-pool-reg])
             [cg.run.fusion :as fusion]
+            [cg.run.eos :as eos]
             [cg.run.flow :as cg-flow]
             #?(:clj [clojure.tools.logging :as log])
             #?(:cljs ["cljc-flow/flow" :as flow])
@@ -542,33 +543,31 @@
   (cg-flow/pid (or (:name model) "anon") node-id))
 
 (defn collection-operation->step
-  "A step fn that collects :expected-count items, then applies the collection
-  operation one time and emits the result. `schema` orders params map values."
+  "A step fn that collects the items until each of its :n-inputs connections
+  sent eos/eos, then applies the collection operation one time and emits the
+  result and eos/eos. `schema` orders params map values."
   [op-fn params schema]
   (fn
-    ([] {:params (assoc params :expected-count 0) ; Will be set during flow construction
+    ([] {:params (assoc params :n-inputs 0) ; model->flow gives the count
          :ins {:in "Items"}
          :outs {:out "Result"}})
 
     ([args]
-     (let [expected (:expected-count args 0)]
-       {:collected []
-        :expected expected}))
+     {:collected []
+      :n-inputs (:n-inputs args 0)
+      :eos-count 0})
 
     ([state _transition]
      state)
 
     ([state _in-name msg]
-     (let [new-collected (conj (:collected state) msg)
-           expected (:expected state)]
-       (if (= (count new-collected) expected)
-         (let [result (apply-params op-fn new-collected params schema)]
-           [(assoc state :collected new-collected) {:out [result]}])
-         [(assoc state :collected new-collected) {}])))))
-
-#?(:cljs
-   (defn- thenable? [x]
-     (and (some? x) (fn? (.-then x)))))
+     (if (eos/eos? msg)
+       (let [n (inc (:eos-count state))
+             state' (assoc state :eos-count n)]
+         (if (= n (:n-inputs state))
+           [state' {:out [(apply-params op-fn (:collected state) params schema) eos/eos]}]
+           [state' {}]))
+       [(update state :collected conj msg) {}]))))
 
 #?(:cljs
    (defn- lift1-async->step
@@ -583,7 +582,7 @@
        ([_state _input msg]
         (let [emit (fn [m] [nil (when (some? m) {:out [m]})])
               r (f msg)]
-          (if (thenable? r)
+          (if (eos/thenable? r)
             (.then r emit)
             (emit r)))))))
 
@@ -599,7 +598,7 @@
          (if (< i total)
            (let [row (nth rows i)
                  r   (fusion/apply-row-chain row [row-fn])
-                 r   (if (thenable? r)
+                 r   (if (eos/thenable? r)
                        (await (.catch r (fn [t] (assoc row :error (ex-message t)))))
                        r)
                  n   (inc i)]
@@ -630,6 +629,12 @@
                  (fn [e]
                    (trace/busy-end! tag (ex-message e))
                    (throw e))))))))
+
+(defn- collection-node?
+  "True when the operation node `op-node` runs at the collection level. :mode
+  and :execution name the level, as in operation->step."
+  [op-node]
+  (contains? #{:coll :collection-level} (:mode op-node (:execution op-node :item))))
 
 (defn operation->step
   "Convert the operation node `op-node` to a step fn for flow/create-flow.
@@ -778,8 +783,8 @@
         (assoc model :nodes new-nodes :edges new-edges)))))
 
 (defn- source-step
-  "A step fn that emits the items of `data` one time, on a dummy :trigger
-  input."
+  "A step fn that emits the items of `data` one time, then eos/eos, on a
+  dummy :trigger input."
   [data]
   (letfn [(step-fn
             ([] {:params {}
@@ -796,19 +801,20 @@
              (if (:emitting state)
                [state {}]
                [(assoc state :emitting true)
-                {:out (:items state)}])))]
+                {:out (conj (:items state) eos/eos)}])))]
     step-fn))
 
 (defn- sink-step
   "A step fn that collects results in `result-atom` and calls `completion-fn`
-  when `expected-count` results are in. Only completion-fn marks completion."
+  when each of its `n-inputs` connections sent eos/eos. Only completion-fn
+  marks completion."
   ([result-atom] (sink-step result-atom nil nil))
-  ([result-atom expected-count completion-fn]
+  ([result-atom n-inputs completion-fn]
    (letfn [(step-fn
              ([] {:params {}
                   :ins {:in "Data"}
                   :outs {}})
-             ([_args] {:results []})
+             ([_args] {:results [] :eos-count 0})
              ([state lifecycle]
               ;; Use the literal, not ::flow/stop. squint builds an auto-resolved
               ;; keyword from the module specifier: ::flow/stop compiles to
@@ -818,30 +824,28 @@
                 (reset! result-atom (:results state)))
               state)
              ([state _in-name msg]
-              (let [new-state (update state :results conj msg)]
-                (when (and expected-count completion-fn
-                           (= (count (:results new-state)) expected-count))
-                  (reset! result-atom (:results new-state))
-                  (completion-fn))
-                [new-state {}])))]
+              (if (eos/eos? msg)
+                (let [n (inc (:eos-count state))]
+                  (when (and (= n n-inputs) completion-fn)
+                    (reset! result-atom (:results state))
+                    (completion-fn))
+                  [(assoc state :eos-count n) {}])
+                [(update state :results conj msg) {}])))]
      step-fn)))
 
 (defn- table-source-step
   "A source step for table-> mode: it emits `ds` in batches, each in a
-  FlowDataset wrapper."
+  FlowDataset wrapper, then eos/eos."
   [ds opts]
   (let [batches (dataset/dataset->batches ds opts)
-        batch-count (count batches)
         table-meta {:cg.dataset/table-rows (dataset/row-count ds)}
         wrapped-batches (mapv #(dataset/wrap-dataset % table-meta) batches)]
     (fn step-fn
-      ([] {:params {:batch-count batch-count}
-           :ins {:trigger "Start signal"}
+      ([] {:ins {:trigger "Start signal"}
            :outs {:out "Dataset batches"}})
 
       ([_args]
-       {:batch-count batch-count
-        :batches wrapped-batches
+       {:batches wrapped-batches
         :emitting false})
 
       ([state _lifecycle] state)
@@ -850,7 +854,7 @@
        (if (:emitting state)
          [state {}]
          [(assoc state :emitting true)
-          {:out (:batches state)}])))))
+          {:out (conj (:batches state) eos/eos)}])))))
 
 #?(:clj
    (defn- assemble-batches
@@ -877,19 +881,19 @@
          assembled))))
 
 (defn- table-sink-step
-  "A sink step for table-> mode: when `expected-batch-count` batches are in,
-  it stores the assembled dataset in `result-atom` and calls `completion-fn`."
-  [result-atom expected-batch-count completion-fn]
+  "A sink step for table-> mode: when each of its `n-inputs` connections sent
+  eos/eos, it stores the assembled dataset in `result-atom` and calls
+  `completion-fn`."
+  [result-atom n-inputs completion-fn]
   (fn step-fn
-    ([] {:params {:expected-batch-count expected-batch-count}
+    ([] {:params {:n-inputs n-inputs}
          :ins {:in "Dataset batches"}
          :outs {}})
 
     ;; The batches stay wrapped in the state, because postwalk must not walk
     ;; into them.
     ([_args]
-     {:received-count 0
-      :expected expected-batch-count
+     {:eos-count 0
       :batches []})
 
     ([state lifecycle]
@@ -900,15 +904,13 @@
      state)
 
     ([state _in-name msg]
-     (let [new-batches (conj (:batches state) msg)
-           new-count (inc (:received-count state))
-           new-state (assoc state :batches new-batches :received-count new-count)]
-       (when (and (:expected new-state)
-                  (= new-count (:expected new-state))
-                  completion-fn)
-         (reset! result-atom (assemble-batches new-batches))
-         (completion-fn))
-       [new-state {}]))))
+     (if (eos/eos? msg)
+       (let [n (inc (:eos-count state))]
+         (when (and (= n n-inputs) completion-fn)
+           (reset! result-atom (assemble-batches (:batches state)))
+           (completion-fn))
+         [(assoc state :eos-count n) {}])
+       [(update state :batches conj msg) {}]))))
 
 (defn- bind-sources
   "Map each source node id of `model` to its data in `bindings`, which has
@@ -986,10 +988,30 @@
        :else
        {"_result" (preview-value results 500)})))
 
+(defn- row-errors
+  "{:failed-rows :total-rows :first-error} of the rows of `results` that
+   carry :error, or nil when none does. A per-row op that throws leaves
+   :error on its row and the run goes on, therefore a run whose rows all fail
+   gives no other sign of it. A dataset reads only its :error column."
+  [results]
+  (let [errors (cond
+                 (dataset/dataset? results)
+                 (when (dataset/has-column? results :error)
+                   (vec (dataset/column results :error)))
+
+                 (sequential? results)
+                 (mapv (fn [r] (when (map? r) (get r :error))) results))
+        failed (filterv some? errors)]
+    (when (seq failed)
+      {:failed-rows (count failed)
+       :total-rows  (count errors)
+       :first-error (str (first failed))})))
+
 (defn model->flow
   "A flow config for a model: {:config {:procs :conns} :result-atom :completed
   :sources :is-table-mode?}. `opts`: :batch-size (max rows of a table-> batch,
-  default 64000) and :row-id-keys (the row keys that name a row, default [:id])."
+  default 64000 on the JVM and 1000 on JS) and :row-id-keys (the row keys that
+  name a row, default [:id])."
   ([model bindings] (model->flow model bindings {}))
   ([model bindings opts]
    (let [model (expand-groups model)
@@ -1035,41 +1057,28 @@
                               (filter #(= :operation (:type %))
                                       (:nodes model)))
 
-        ;; Completion needs the item count of all sources: the items of each
-        ;; :source node, and 1 item for each source operation node.
-         source-op-count (count
-                          (filter (fn [node]
-                                    (when (= :operation (:type node))
-                                      (let [fn-ref (:fn node)
-                                            fn-sym (when fn-ref
-                                                     #?(:clj (cond
-                                                               (keyword? fn-ref) (subs (str fn-ref) 1)
-                                                               :else (str fn-ref))
-                                                        :cljs (str fn-ref)))
-                                            op-info (feature/get-operation-info fn-sym)]
-                                        (= :source (:type op-info)))))
-                                  (:nodes model)))
-
-        ;; In table mode the count is in batches, and each source sets it.
-         total-items (if is-table-mode?
-                       nil
-                       (+ (reduce + 0 (map count (vals sources)))
-                          source-op-count))
-
-        ;; With a collection operation the sink expects 1 item, because that
-        ;; operation makes 1 result from N items.
-         has-collection-op? (some #(= :coll (:mode % :item))
-                                  (filter #(= :operation (:type %))
-                                          (:nodes model)))
-         sink-expected-count (cond
-                               is-table-mode? nil
-                               has-collection-op? 1
-                               :else total-items)
-
          result-atom (atom nil)
          completed (atom false)
          completion-fn #(reset! completed true)
-         batch-counts (atom {})
+
+        ;; Each edge is a connection [[from :out] [to :in]]. No trigger conn is
+        ;; necessary, because both flow systems make the :trigger channels
+        ;; from the step descriptions. Fusion: an edge into a folded node is
+        ;; internal and is dropped, and an edge from the last node of a fused
+        ;; group leaves from the representative.
+         conns (into []
+                     (keep (fn [edge]
+                             (let [{:keys [from to]} edge]
+                               (cond
+                                 (contains? skipped-ids to) nil
+                                 (contains? last-to-rep from)
+                                 [[(get last-to-rep from) :out] [to :in]]
+                                 (contains? skipped-ids from) nil
+                                 :else [[from :out] [to :in]]))))
+                     (:edges model))
+
+        ;; A proc sends eos/eos after an eos/eos from each of these.
+         n-inputs (frequencies (map (fn [[_ [to _]]] to) conns))
 
         ;; trace/with-worker-busy attributes the work on each row to the pool
         ;; thread that ran it.
@@ -1146,9 +1155,11 @@
                       (contains? fused-steps pid)
                       (assoc acc pid
                              {:proc (cg-flow/make-process
-                                     (cg-flow/instrument-flow-step
-                                      (wire-pid model pid)
-                                      (get fused-steps pid)))
+                                     (eos/forward-eos
+                                      (cg-flow/instrument-flow-step
+                                       (wire-pid model pid)
+                                       (get fused-steps pid))
+                                      (get n-inputs pid 0)))
                               :args {}})
 
                       :else
@@ -1156,73 +1167,60 @@
                              (case (:type node)
                                :source
                                (if is-table-mode?
-                                 (let [ds (get sources pid)
-                                       _ (when-not (dataset/dataset? ds)
-                                           (throw (ex-info "table-> mode requires dataset bindings"
-                                                           {:source pid
-                                                            :data-type (type ds)})))
-                                       step (table-source-step ds (or batch-opts {}))
-                                       batch-count (:batch-count (:params (step)))]
-                                   (swap! batch-counts assoc pid batch-count)
-                                   {:proc (cg-flow/make-process step)
+                                 (let [ds (get sources pid)]
+                                   (when-not (dataset/dataset? ds)
+                                     (throw (ex-info "table-> mode requires dataset bindings"
+                                                     {:source pid
+                                                      :data-type (type ds)})))
+                                   {:proc (cg-flow/make-process (table-source-step ds (or batch-opts {})))
                                     :args {}})
                                  {:proc (cg-flow/make-process (source-step (get sources pid)))
                                   :args {}})
 
                                :operation
                                (let [has-incoming-edge? (some #(= pid (:to %)) (:edges model))
-                                     mode (:mode node :item)
-                                     args (if (= mode :coll)
-                                            {:expected-count total-items}
-                                            {})]
-                                 (if has-incoming-edge?
+                                     step (fn [] (cg-flow/instrument-flow-step
+                                                  (wire-pid model pid)
+                                                  (operation->step node opts)))]
+                                 (cond
+                                   ;; No incoming edge: a source operation.
+                                   (not has-incoming-edge?)
                                    {:proc (cg-flow/make-process
-                                           (cg-flow/instrument-flow-step
-                                            (wire-pid model pid)
-                                            (operation->step node opts)))
-                                    :args args}
-                                ;; No incoming edge: a source operation.
+                                           (eos/end-with-eos
+                                            (cg-flow/instrument-flow-step
+                                             (wire-pid model pid)
+                                             (source-operation->step
+                                              (resolve-operation (:fn node))
+                                              (:params node)
+                                              (op-schema node)))))
+                                    :args {}}
+
+                                   ;; A collection op sends eos/eos itself,
+                                   ;; after its result.
+                                   (collection-node? node)
+                                   {:proc (cg-flow/make-process (step))
+                                    :args {:n-inputs (get n-inputs pid 0)}}
+
+                                   :else
                                    {:proc (cg-flow/make-process
-                                           (cg-flow/instrument-flow-step
-                                            (wire-pid model pid)
-                                            (source-operation->step
-                                             (resolve-operation (:fn node))
-                                             (:params node)
-                                             (op-schema node))))
+                                           (eos/forward-eos (step) (get n-inputs pid 0)))
                                     :args {}}))
 
                                :sink
                                (if is-table-mode?
-                                 (let [expected-batches (reduce + 0 (vals @batch-counts))]
-                                   {:proc (cg-flow/make-process (table-sink-step result-atom
-                                                                                 expected-batches
-                                                                                 completion-fn))
-                                    :args {}})
+                                 {:proc (cg-flow/make-process (table-sink-step result-atom
+                                                                               (get n-inputs pid 0)
+                                                                               completion-fn))
+                                  :args {}}
                                  {:proc (cg-flow/make-process (sink-step result-atom
-                                                                         sink-expected-count
+                                                                         (get n-inputs pid 0)
                                                                          completion-fn))
                                   :args {}})
 
                                (throw (ex-info (str "Unknown node type: " (:type node))
                                                {:node node})))))))
                 {}
-                (:nodes model))
-
-        ;; Each edge is a connection [[from :out] [to :in]]. No trigger conn is
-        ;; necessary, because both flow systems make the :trigger channels
-        ;; from the step descriptions. Fusion: an edge into a folded node is
-        ;; internal and is dropped, and an edge from the last node of a fused
-        ;; group leaves from the representative.
-         conns (into []
-                     (keep (fn [edge]
-                             (let [{:keys [from to]} edge]
-                               (cond
-                                 (contains? skipped-ids to) nil
-                                 (contains? last-to-rep from)
-                                 [[(get last-to-rep from) :out] [to :in]]
-                                 (contains? skipped-ids from) nil
-                                 :else [[from :out] [to :in]]))))
-                     (:edges model))]
+                (:nodes model))]
 
      {:config {:procs procs
                :conns conns}
@@ -1316,9 +1314,10 @@
             :pids (mapv #(wire-pid flow-model (:id %))
                         (filter #(= :operation (:type %)) (:nodes flow-model)))
             :triggers (source-proc-ids flow-model)
-            #?@(:clj [:complete-data (fn [results]
-                                       (when (some? results)
-                                         {:results-preview (results-preview results)}))])))))
+            :complete-data (fn [results]
+                             (merge (row-errors results)
+                                    #?(:clj (when (some? results)
+                                              {:results-preview (results-preview results)}))))))))
 
 (defn run-operation
   "Run one operation through a flow. Not implemented: this fn always throws."
@@ -1333,8 +1332,8 @@
 
 #?(:clj
    (def ^:private loaded-module-hashes
-     "Module path -> content hash of the last load-module evaluation in the
-      current CG context. reset-context! clears it."
+     "SCI context -> module path -> content hash of the last load-module
+      evaluation in that context. reset-context! clears it."
      (atom {})))
 
 #?(:clj
@@ -1345,7 +1344,11 @@
        (reset! cg-context-atom ((resolve 'cg.dsl/create-cg-context))))
      @cg-context-atom))
 
-#?(:clj (declare ^:dynamic *cg-context*))
+#?(:clj
+   (def ^:dynamic *cg-context*
+     "The SCI context of eval-cg, and so of run-file, when bound. A backend
+      session binds its own context, so that a run keeps its values there."
+     nil))
 
 #?(:cljs (def ^:private js-model (js* "model")))
 #?(:cljs (def ^:private js-macros (js* "macros")))
@@ -1466,8 +1469,8 @@
 
 #?(:cljs
    (defn- eval-globals
-     "The globals that compiled CG code reads: squint_core, the cg namespaces
-      under their usual aliases, and the threading-macro fns."
+     "The globals that compiled CG code reads: squint_core and the cg namespaces
+      under their usual aliases."
      []
      (let [cg-println (fn [& args]
                         (apply js/console.log
@@ -1488,7 +1491,56 @@
         "ds" js-dataset
         "io" js-io
         "squint_core" cg-squint-core
-        "register_alias_BANG_" macros/register-alias!})))
+        "register_alias_BANG_" macros/register-alias!
+        ;; The calls that mark-defs puts in the text of a run.
+        "__cg_def_start" trace/def-start!
+        "__cg_def_end" trace/def-end!})))
+
+#?(:cljs
+   (def ^:private def-line
+     "A top-level def at the start of a line, and its name."
+     (js/RegExp. "^\\(def\\s+(?:\\^\\S+\\s+)*([^\\s\\[\\]()\"]+)")))
+
+#?(:cljs
+   (defn- scan-line
+     "The [depth in-string?] at the end of `line`, from the state at its
+      start. A backslash escapes the next char, in a string and in a char
+      literal."
+     [[depth in-string?] line]
+     (loop [i 0 depth depth in-string? in-string?]
+       (let [c (.charAt line i)]
+         (cond
+           (>= i (count line)) [depth in-string?]
+           (= c "\\") (recur (+ i 2) depth in-string?)
+           (= c "\"") (recur (inc i) depth (not in-string?))
+           in-string? (recur (inc i) depth true)
+           (= c ";") [depth false]
+           (str/includes? "([{" c) (recur (inc i) (inc depth) false)
+           (str/includes? ")]}" c) (recur (inc i) (dec depth) false)
+           :else (recur (inc i) depth false))))))
+
+#?(:cljs
+   (defn- mark-defs
+     "`text` with a call on the line before each top-level form at the start of
+      a line, for the def events of the loader cards. A def opens its card, and
+      another form completes the open card. A call at the end completes the
+      last card. The ns form gets no call, because a module starts with it.
+      The calls go on their own lines, because module-def-names finds a def at
+      the start of a line."
+     [text]
+     (let [lines (str/split text #"\n")]
+       (str (str/join "\n"
+                      (map (fn [line [depth in-string?]]
+                             (cond
+                               (or (pos? depth) in-string?) line
+                               (not (str/starts-with? line "(")) line
+                               (re-find #"^\(ns[\s)]" line) line
+                               :else (if-let [m (.exec def-line line)]
+                                       (str "(js/globalThis.__cg_def_start \"" (aget m 1) "\")\n" line)
+                                       (str "(js/globalThis.__cg_def_end)\n" line))))
+                           lines
+                           (reductions scan-line [0 false] lines)))
+            "\n(js/globalThis.__cg_def_end)\n"))))
 
 #?(:cljs
    (defn- set-globals! [m]
@@ -1647,29 +1699,44 @@
        (register-op! (str (:ns (meta v))) (var-op-decl v) @v))))
 
 #?(:clj
+   (defn- def-form-name
+     "The name of a (def name ...) form, or nil."
+     [form]
+     (when (and (seq? form) (= 'def (first form)) (symbol? (second form)))
+       (name (second form)))))
+
+#?(:clj
    (defn eval-cg*
      "Evaluate the CG code string `code-str` in the SCI context `ctx` form by
       form and give the last value. A ^:op defn registers before the next form
-      expands. The forms of a top-level (do ...) are top-level forms."
-     [ctx code-str]
-     (let [rdr (sci/reader code-str)
-           eval-top (fn eval-top [form]
-                      (if (and (seq? form) (= 'do (first form)))
-                        (reduce (fn [_ f] (eval-top f)) nil (rest form))
-                        (doto (sci/eval-form ctx form) register-op-var!)))]
+      expands. The forms of a top-level (do ...) are top-level forms. With
+      :def-events? in `opts`, each top-level def emits the def events of its
+      loader card (see cg.trace/call-in-def)."
+     ([ctx code-str] (eval-cg* ctx code-str nil))
+     ([ctx code-str {:keys [def-events?]}]
+      (let [rdr (sci/reader code-str)
+            eval-form (fn [form]
+                        (if-let [nm (when def-events? (def-form-name form))]
+                          (trace/call-in-def nm #(sci/eval-form ctx form))
+                          (sci/eval-form ctx form)))
+            eval-top (fn eval-top [form]
+                       (if (and (seq? form) (= 'do (first form)))
+                         (reduce (fn [_ f] (eval-top f)) nil (rest form))
+                         (doto (eval-form form) register-op-var!)))]
        (sci/binding [sci/ns @sci/ns]
          (loop [v nil]
            (let [form (sci/parse-next ctx rdr)]
              (if (= :sci.core/eof form)
                v
-               (recur (eval-top form)))))))))
+               (recur (eval-top form))))))))))
 
 (defn eval-cg
-  "Evaluate a CG code string in the default context (SCI on the JVM, squint
-  on JS) and give the value of the last form. A def stays visible in the next
-  call. On JS the result gets no clj->js conversion."
+  "Evaluate a CG code string in *cg-context* when it is bound, else in the
+  default context (SCI on the JVM, squint on JS), and give the value of the
+  last form. A def stays visible in the next call. On JS the result gets no
+  clj->js conversion."
   [code-str]
-  #?(:clj (eval-cg* (ensure-cg-context!) code-str)
+  #?(:clj (eval-cg* (or *cg-context* (get-cg-context)) code-str)
      :cljs (eval-cg-cljs code-str)))
 
 (defn eval-cg-file
@@ -1782,6 +1849,26 @@
           (recur (rest todo) out)))
       out)))
 
+#?(:cljs
+   (defn- ^:async eval-run-text!
+     "Evaluate the text of a run, with the def events of mark-defs. Resolves to
+      the namespace object of a module, or nil for text with no ns form. An
+      error completes the open def with def-error."
+     [text file]
+     (let [marked (mark-defs text)]
+       (try
+         (if (re-find #"^\s*(?:;[^\n]*\n\s*)*\(ns\s" text)
+           (await (load-entry-module! marked file))
+           ;; As load-entry-module! does: run/script-file names the file.
+           (do (set! *script-file* file)
+               (try
+                 (eval-cg marked)
+                 nil
+                 (finally (set! *script-file* nil)))))
+         (catch :default e
+           (trace/def-end! e)
+           (throw e))))))
+
 (defn ^:async run-file
   "Evaluate the .cg source `text` and run one model. Gives {:model :result :layers}, a Promise on cljs.
   `opts`: :model, :file, :grammar-wasm, :map-layers (see run-map-layer-models); others go to run-model."
@@ -1791,16 +1878,9 @@
               (await (parser/init! opts))))
    #?(:cljs (await (load-deps! text)))
    (let [file-ns #?(:clj (do (binding [*script-file* (or (:file opts) *script-file*)]
-                               (eval-cg text))
+                               (eval-cg* (or *cg-context* (get-cg-context)) text {:def-events? true}))
                              (file-ns-prefix text))
-                    :cljs (if (re-find #"^\s*(?:;[^\n]*\n\s*)*\(ns\s" text)
-                            (await (load-entry-module! text (:file opts)))
-                            ;; As load-entry-module! does: run/script-file names the file.
-                            (do (set! *script-file* (:file opts))
-                                (try
-                                  (eval-cg text)
-                                  nil
-                                  (finally (set! *script-file* nil))))))
+                    :cljs (await (eval-run-text! text (:file opts))))
          nm (or (:model opts)
                 (last #?(:clj (model-names text opts)
                          :cljs (await (model-names text opts)))))]
@@ -1873,13 +1953,14 @@
        ;; BEFORE the eval, because a load cycle must end: module A loads B,
        ;; whose top loads A, which must read as loaded. A module that throws
        ;; removes its record and is evaluated again on the next load.
-       (let [h (hash content)]
-         (when-not (= h (get @loaded-module-hashes path))
-           (swap! loaded-module-hashes assoc path h)
+       (let [h (hash content)
+             ctx (or *cg-context* (get-cg-context))]
+         (when-not (= h (get-in @loaded-module-hashes [ctx path]))
+           (swap! loaded-module-hashes assoc-in [ctx path] h)
            (try
              (eval-cg content)
              (catch Throwable e
-               (swap! loaded-module-hashes dissoc path)
+               (swap! loaded-module-hashes update ctx dissoc path)
                (throw e)))))
        {:ns-name (:ns-name ns-info)
         :path path
@@ -2037,9 +2118,3 @@
      (reset! loaded-module-hashes {})
      (reset! cg-context-atom nil)
      (get-cg-context)))
-
-#?(:clj
-   (def ^:dynamic *cg-context*
-     "Not read by this namespace: the default context is in cg-context-atom
-      (see get-cg-context)."
-     nil))

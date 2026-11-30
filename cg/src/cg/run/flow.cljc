@@ -216,8 +216,14 @@
                results (loop []
                          (let [elapsed (- (System/currentTimeMillis) start-time)]
                            (cond
+                             ;; A step that throws puts its error on
+                             ;; error-chan before it reads the next message.
+                             ;; Thus the error of a failed batch is in the
+                             ;; chan when eos/eos completes the sink.
                              @completed
-                             @result-atom
+                             (if-let [err (async/poll! error-chan)]
+                               (throw (flow-error-ex err))
+                               @result-atom)
 
                              ;; The error check: this clause throws or falls through.
                              (let [err (async/poll! error-chan)]
@@ -316,6 +322,14 @@
                                             (let [elapsed (- (js/Date.now) start-time)
                                                   err (ca/poll! error-chan)]
                                               (cond
+                                                ;; A step error goes to error-chan and the process
+                                                ;; loop continues. Without this poll, an op that
+                                                ;; throws gives a silent hang until the timeout.
+                                                ;; It comes before @completed, because eos/eos
+                                                ;; completes the sink after a failed batch too.
+                                                (some? err)
+                                                (reject (flow-error-ex err))
+
                                                 @completed
                                                 (do
                                                   (flow/stop flow-obj)
@@ -325,12 +339,6 @@
                                                   (if return-flow?
                                                     (resolve {:results @result-atom :flow flow-obj})
                                                     (resolve @result-atom)))
-
-                                                ;; A step error goes to error-chan and the process
-                                                ;; loop continues. Without this poll, an op that
-                                                ;; throws gives a silent hang until the timeout.
-                                                (some? err)
-                                                (reject (flow-error-ex err))
 
                                                 (> elapsed timeout-ms)
                                                 (reject (ex-info "Flow execution timeout"

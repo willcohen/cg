@@ -52,7 +52,9 @@
        "test/cg/run/when_row_runtime_test.cljc"
        "test/cg/run/per_row_dispatch_test.cljc"
        "test/cg/run/param_order_test.cljc"
+       "test/cg/run/eos_test.cljc"
        "test/cg/run/flow_timeout_test.cljc"
+       "test/cg/def_events_test.cljc"
        "test/cg/cli_file_test.cljc"
        "test/cg/eval_destructuring_test.cljc"
        "test/cg/run/op_rung_test.cljc"
@@ -126,8 +128,9 @@
                   "src/cg/codegen.cljc"
                   "src/cg/introspect.cljc"
                   "src/cg/metadata.cljc"
-                  ;; run.mjs imports fusion, flow and trace_js.
+                  ;; run.mjs imports fusion, eos, flow and trace_js.
                   "src/cg/run/fusion.cljc"
+                  "src/cg/run/eos.cljc"
                   "src/cg/run/flow.cljc"
                   "src/cg/trace_js.cljs"
                   "src/cg/run.cljc"

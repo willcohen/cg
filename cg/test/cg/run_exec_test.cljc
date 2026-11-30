@@ -146,6 +146,19 @@
               "the message names the models of the file")))
 
 #?(:clj
+   (deftest run-file-runs-in-the-bound-context
+     (let [ctx ((requiring-resolve 'cg.dsl/create-cg-context))
+           code "(require '[cg.feature :as f])
+(require '[cg.geo :as geo])
+(require '[cg.macros :refer [item->]])
+(def bound-ctx-pts [(f/point 0 0)])
+(def bound-ctx-model (item-> :bound-ctx-pts (geo/buffer 1)))"]
+       (is (= "bound-ctx-model" (:model (binding [run/*cg-context* ctx] (run/run-file code)))))
+       (is (some? (run/eval-cg* ctx "bound-ctx-pts")) "the defs go to the bound context")
+       (is (nil? (try (run/eval-cg "bound-ctx-pts") (catch Exception _ nil)))
+           "the default context does not get them"))))
+
+#?(:clj
    (deftest test-eval-and-run-model
      ;; JVM only: reading a .cg file needs SCI and a filesystem.
      (let [my-model (run/eval-cg-file "test/fixtures/model-inspection.cg")]

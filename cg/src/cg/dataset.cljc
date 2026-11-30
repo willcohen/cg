@@ -1571,8 +1571,7 @@
      (defn dataset->batches
        "Splits a dataset into a seq of datasets of at most :batch-size rows
         (default 1000). A dataset of no rows is one empty batch, as on the
-        JVM: a table flow ends when its sink has a result for each batch, and
-        with no batch it would wait until its timeout."
+        JVM, so that each op of a table run runs on it."
        ([ds] (dataset->batches ds {}))
        ([ds opts]
         (let [batch-size (get opts :batch-size 1000)

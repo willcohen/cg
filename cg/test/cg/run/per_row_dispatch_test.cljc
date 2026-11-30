@@ -22,12 +22,14 @@
                     [cg.run.fusion :as fusion]
                     cg.feature
                     [cg.macros :refer [table->]]
+                    [cg.test-runner :refer [collect-events]]
                     [tech.v3.dataset :as ds])
      :cljs (:require [cljs.test :refer [deftest is]]
                      ["../../../src/cg/run.mjs" :as run]
                      ["../../../src/cg/run/fusion.mjs" :as fusion]
                      ["../../../src/cg/dataset.mjs" :as dataset]
                      ["../../../src/cg/feature.mjs" :as feature]
+                     ["../../../src/cg/trace_js.mjs" :as trace]
                      ["../wasmts_setup.mjs" :refer [init_wasmts_BANG_]]
                      ["../test_runner.mjs" :refer [run_tests_and_exit_BANG_ after]])))
 
@@ -42,6 +44,15 @@
 (defn- check-doubled-rows! [rows]
   (is (= [2 4 6 8] (vec (mapv :doubled rows))))
   (is (= [1 2 3 4] (vec (mapv :n rows)))))
+
+(defn- check-row-errors!
+  "The flow-complete event counts the rows that a throwing per-row op left
+   with :error, because the run goes on and gives no other sign of them."
+  [events]
+  (let [done (first (filter (fn [e] (= "flow-complete" (:kind e))) events))]
+    (is (= 2 (:failed-rows done)))
+    (is (= 4 (:total-rows done)))
+    (is (= "even n" (:first-error done)))))
 
 #?(:clj
    (do
@@ -60,10 +71,24 @@
        (assoc! parcel-row :doubled (inc (:doubled parcel-row))))
      (register-op! #'tdt-incr-doubled)
 
+     (defn ^:op tdt-fail-even
+       {:row-reads #{:n} :row-writes #{:doubled}}
+       [^:row parcel-row]
+       (if (even? (:n parcel-row))
+         (throw (ex-info "even n" {}))
+         (assoc! parcel-row :doubled (:n parcel-row))))
+     (register-op! #'tdt-fail-even)
+
      (deftest a-run-over-no-rows-ends-at-once
        (let [result (run/run-model (table-> :input (tdt-double-n))
                                    {:input (ds/->>dataset [])} {:timeout-ms 3000})]
          (is (zero? (ds/row-count result)))))
+
+     (deftest a-run-counts-the-rows-that-failed
+       (let [d (ds/->>dataset [{:n 1} {:n 2} {:n 3} {:n 4}])]
+         (check-row-errors!
+          (collect-events
+           #(run/run-model (table-> :input (tdt-fail-even)) {:input d} {:timeout-ms 10000})))))
 
      (deftest per-row-op-runs-in-table-mode
        (let [d (ds/->>dataset [{:n 1} {:n 2} {:n 3} {:n 4}])
@@ -100,10 +125,16 @@
                                     {:type "transformer" :row-shape "per-geometry"})
        (feature/register-operation! "cg.probe/double-n"
                                     {:type "transformer" :row-shape "per-row"})
+       (feature/register-operation! "cg.probe/fail-even"
+                                    {:type "transformer" :row-shape "per-row"})
        (run/register-namespace!
         "cg.probe"
         #js {:identity_geom (fn [g] (swap! geometry-op-calls inc) g)
-             :double_n (fn [row] (aset row "doubled" (* 2 (:n row))) row)}))
+             :double_n (fn [row] (aset row "doubled" (* 2 (:n row))) row)
+             :fail_even (fn [row]
+                          (if (even? (:n row))
+                            (throw (js/Error. "even n"))
+                            (do (aset row "doubled" (:n row)) row)))}))
 
      (defn- table-model [op-fn]
        {:nodes [{:type :source :id :input-src :data-ref :input :schema {}}
@@ -122,6 +153,16 @@
        (after (run/run-model (table-model "cg.probe/double-n")
                              {:input (dataset/->dataset {:n [1 2 3 4]})} {:timeout-ms 10000})
               (comp check-doubled-rows! result-rows)))
+
+     (deftest a-run-counts-the-rows-that-failed
+       (register-probe-ops!)
+       (let [events #js []
+             l (trace/add-trace-listener (fn [e] (.push events e)))]
+         (-> (run/run-model (table-model "cg.probe/fail-even")
+                            {:input (dataset/->dataset {:n [1 2 3 4]})}
+                            {:timeout-ms 10000})
+             (.finally #(trace/remove-trace-listener l))
+             (.then (fn [_] (check-row-errors! (vec events)))))))
 
      (deftest a-run-over-no-rows-ends-at-once
        (register-probe-ops!)
