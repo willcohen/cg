@@ -48,12 +48,6 @@
 ;; and later calls on that object go to the same worker.
 
 #?(:cljs
-   (defn cg-pool
-     "Return the live joint pool, or nil if init-cg-workers! did not run."
-     []
-     (cg-pool-reg/current-pool)))
-
-#?(:cljs
    (defn- resolve-wasmts-handler-url
      "The URL of cg-wasmts-handler.mjs next to the bundle dist/cg.mjs."
      []
@@ -189,13 +183,11 @@
 ;; makes a cycle (geo -> run -> dataset -> geo).
 
 (defn register-bare-op!
-  "Record that the bare op name `op-name` lives in `ns-name`. With `fn-value`,
-   also store the fn, which an op that a .cg file defines needs."
-  ([op-name ns-name]
-   (feature/register-bare-op-namespace! op-name ns-name))
-  ([op-name ns-name fn-value]
-   (feature/register-bare-op-namespace! op-name ns-name)
-   (feature/register-bare-op-fn! ns-name op-name fn-value)))
+  "Record that the bare op name `op-name` lives in `ns-name`, and store its fn
+   `fn-value`."
+  [op-name ns-name fn-value]
+  (feature/register-bare-op-namespace! op-name ns-name)
+  (feature/register-bare-op-fn! ns-name op-name fn-value))
 
 ;; An operation is a defn whose name has the metadata ^:op. Its decl has
 ;; the shape of the parser's OperationDecl. Because of this, a test can
@@ -1235,12 +1227,6 @@
   [model]
   (expand-groups model))
 
-(defn model->flow-config
-  "The flow config of `model`, without execution. See model->flow for the
-  shape."
-  [model bindings]
-  (model->flow model bindings))
-
 (defn create-flow
   "Create a flow from `model` and `bindings`. The flow is not started."
   [model bindings]
@@ -1275,8 +1261,8 @@
 
 (defn run-model
   "Run `flow-model` with `bindings` (source :data-ref -> data) and give the sink
-  results, a Promise on JS. `opts`: :timeout-ms (60000), :batch-size, :name,
-  :return-flow? ({:results :flow}). Throws ex-info :type :timeout or :flow-error."
+  results, a Promise on JS. `opts`: :timeout-ms (60000), :batch-size and :name.
+  Throws ex-info :type :timeout or :flow-error."
   [flow-model bindings opts]
   (let [flow-model #?(:cljs (if (object? flow-model)
                               ;; A squint keyword is a string. Because of this,
@@ -1309,7 +1295,7 @@
     #?(:clj (ensure-cg-workers!))
     (cg-flow/run-flow
      (model->flow flow-model bindings opts)
-     (assoc (select-keys opts [:timeout-ms :return-flow?])
+     (assoc (select-keys opts [:timeout-ms])
             :name (:name flow-model)
             :pids (mapv #(wire-pid flow-model (:id %))
                         (filter #(= :operation (:type %)) (:nodes flow-model)))
@@ -1318,14 +1304,6 @@
                              (merge (row-errors results)
                                     #?(:clj (when (some? results)
                                               {:results-preview (results-preview results)}))))))))
-
-(defn run-operation
-  "Run one operation through a flow. Not implemented: this fn always throws."
-  [op-fn data params _opts]
-  (throw (ex-info "Single operation execution not yet implemented"
-                  {:operation op-fn
-                   :data-count (count data)
-                   :params params})))
 
 ;; cg.dsl loads on first use, because a require of it here makes a cycle.
 #?(:clj (def ^:private cg-context-atom (atom nil)))
@@ -2058,7 +2036,7 @@
              (await (register-dep-ops! dep seen))))))))
 
 #?(:cljs
-   (defn ^:async load-module-text!
+   (defn- ^:async load-module-text!
      "Evaluate `text` as the CG module of `path`. See load-module."
      [path text]
      (let [ns-name (module-ns-name text)]
@@ -2091,7 +2069,7 @@
          (await (load-module-text! path (await (read-module-text path)))))))
 
 #?(:cljs
-   (defn ^:async load-entry-module!
+   (defn- ^:async load-entry-module!
      "Evaluate the opened file as a module, because only a module can wait
       at its top level. Resolves to its namespace object."
      [text file]

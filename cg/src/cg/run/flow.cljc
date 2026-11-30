@@ -188,10 +188,9 @@
      "Run the flow of `flow-def` ({:config :result-atom :completed}) until
       `completed` is true, and give the value of `result-atom`. `opts`: :name
       (default \"anon\"), :triggers (the procs that get [:start] on :trigger),
-      :pids (the pids of flow-start), :timeout-ms (60000), :complete-data (a
-      fn of the results that gives more keys for flow-complete) and
-      :return-flow? ({:results :flow}). Throws ex-info :type :timeout or
-      :flow-error."
+      :pids (the pids of flow-start), :timeout-ms (60000) and :complete-data (a
+      fn of the results that gives more keys for flow-complete). Throws ex-info
+      :type :timeout or :flow-error."
      [{:keys [config result-atom completed]} opts]
      (let [flow-obj (create-pool-flow config)
            flow-name (or (:name opts) "anon")
@@ -200,7 +199,6 @@
            _ (trace/emit! "flow-start" {:flow flow-name :pids (vec (:pids opts))})]
        (try
          (let [timeout-ms (get opts :timeout-ms 60000)
-               return-flow? (get opts :return-flow? false)
 
                ;; flow/start leaves the processes paused.
                {:keys [error-chan]} (flow/start flow-obj)
@@ -238,10 +236,7 @@
                         (merge {:flow flow-name
                                 :ms (- (System/currentTimeMillis) flow-t0)}
                                (when-let [f (:complete-data opts)] (f results))))
-
-           (if return-flow?
-             {:results results :flow flow-obj}
-             results))
+           results)
          (catch Throwable e
            ;; Stop the procs, because a proc can own a thread that fetches
            ;; into an in-port.
@@ -292,7 +287,6 @@
                                        :message (or (and e (.-message e)) (str e))})
                          (reject* e))
                 timeout-ms (get opts :timeout-ms 60000)
-                return-flow? (get opts :return-flow? false)
                 {:keys [error-chan]} (flow/start flow-obj)]
 
             ;; The first ping finds the channels of each proc while the procs
@@ -326,9 +320,7 @@
                                                   ;; No clj->js here: a squint map or vector is a plain
                                                   ;; JS object or array, and clj->js recurses into
                                                   ;; WasmTS geometry proxies and throws.
-                                                  (if return-flow?
-                                                    (resolve {:results @result-atom :flow flow-obj})
-                                                    (resolve @result-atom)))
+                                                  (resolve @result-atom))
 
                                                 (> elapsed timeout-ms)
                                                 (reject (ex-info "Flow execution timeout"
