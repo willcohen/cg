@@ -55,7 +55,19 @@ To run `boston.cg` in a browser, use a desktop browser, because one district nee
 
 If you use direnv, make a file `.envrc` that contains the line `use flake`. Then run `direnv allow`. Git ignores `.envrc`.
 
-Without Nix, install the same tools. JDK 21 rejects a JVM option that the tasks use. On a JDK that is not GraalVM, PROJ and the parser run about 6 times slower. Node.js 24 has a defect that stops the process when a worker pool closes.
+Without Nix, install the same tools. JDK 21 rejects a JVM option that the tasks use. On a JDK other than GraalVM CE 25, the parser runs slower, because it has no JIT compiler. PROJ and GDAL also run slower on a platform without their native library, such as GDAL on Windows. Node.js 24 has a defect that stops the process when a worker pool closes.
+
+### Windows
+
+The procedures also run on Windows in Git Bash, without WSL or Nix. Install the tools with Scoop:
+
+```powershell
+scoop bucket add extras
+scoop bucket add scoop-clojure https://github.com/littleli/scoop-clojure
+scoop install nodejs babashka clj-kondo clj-deps
+```
+
+`npm install` builds a native module with node-gyp, which needs Python and the C++ build tools of Visual Studio. Scoop has no GraalVM CE of the `org.graalvm.*` version in `cg/deps.edn`. Download that release from [graalvm-ce-builds](https://github.com/graalvm/graalvm-ce-builds/releases). Set `JAVA_CMD` to its `bin\java.exe`, because `clj` and `bb` read `JAVA_HOME` only when no other `java` is on `PATH`. On a different JDK 25, such as Temurin, one test of `bb test` fails: `optimizing-runtime-active`.
 
 ## Procedures
 

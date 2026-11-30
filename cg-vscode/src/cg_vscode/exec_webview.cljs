@@ -188,7 +188,7 @@
         (= lane :js)  (post-js-run! !state panel cg-uri text flow)
         (= lane :jvm) (do (reset! !run-docs [])
                           (await (run-jvm-feed! panel channel port text
-                                                (last (.split (.-fsPath cg-uri) "/")))))
+                                                (path/basename (.-fsPath cg-uri)))))
         (= lane :unsupported) (post-needs-backend! panel channel cg-uri)
         (= lane :refused)     (post-refused! panel channel)))))
 

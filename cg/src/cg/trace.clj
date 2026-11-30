@@ -124,12 +124,13 @@
       (Files/deleteIfExists latest)
       (Files/createSymbolicLink latest rel (make-array FileAttribute 0))
       (catch java.nio.file.FileAlreadyExistsException _ nil)
-      (catch UnsupportedOperationException _
-        ;; A filesystem with no symlink support: copy the file.
-        (Files/copy ^Path target ^Path latest
-                    ^"[Ljava.nio.file.CopyOption;"
-                    (into-array java.nio.file.CopyOption
-                                [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))))))
+      (catch Exception _
+        ;; On win32 a symlink needs a privilege, and a hard link needs none.
+        ;; A hard link shows each later event. A copy of the new file is
+        ;; empty, so the run gets no latest.jsonl when the hard link fails.
+        (try
+          (Files/createLink latest target)
+          (catch Exception _ nil))))))
 
 (defonce ^:private active-writer-count (atom 0))
 

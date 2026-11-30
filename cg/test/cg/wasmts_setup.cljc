@@ -16,16 +16,16 @@
 
    JVM callers do not use this ns, because JTS is on the classpath."
   #?(:cljs (:require ["node:fs" :as fs]
-                     ["node:path" :as node-path])))
+                     ["node:path" :as node-path]
+                     ["node:url" :as node-url])))
 
 #?(:clj (set! *warn-on-reflection* true))
 
 #?(:cljs
    (def wasmts-js-path
-     "The wasmts loader bundle. The path is absolute, because a worker imports
-      it as a module specifier and node reads a relative path as a package
-      name. Paths resolve against process.cwd(). Run the test suites from the
-      module root."
+     "The wasmts loader bundle. wasmts-assets gives a worker the file: URL of
+      this path. Paths resolve against process.cwd(). Run the test suites from
+      the module root."
      (node-path/resolve "node_modules/@wcohen/wasmts/dist/wasmts.js")))
 
 #?(:cljs
@@ -36,9 +36,10 @@
    (defn wasmts-assets
      "The loader URL and the .wasm bytes, with the keys cg.run/init-cg-workers!
       uses. A worker is a separate JS context. It cannot see the main-thread
-      fetch shim below. Because of this, it needs the bytes."
+      fetch shim below. Because of this, it needs the bytes. The URL is a
+      file: URL, because Node reads C: as a scheme."
      []
-     {:wasmts-js-url      wasmts-js-path
+     {:wasmts-js-url      (.-href (node-url/pathToFileURL wasmts-js-path))
       :wasmts-wasm-binary (fs/readFileSync wasmts-wasm-path)}))
 
 #?(:cljs

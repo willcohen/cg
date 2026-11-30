@@ -36,7 +36,7 @@
   (js/Promise.
    (fn [resolve _reject]
      (try
-       (let [^js child (cp/spawn bin (into-array args) #js {:cwd cwd})
+       (let [^js child (cp/spawn bin (into-array args) #js {:cwd cwd :windowsHide true})
              out (atom "")]
          (.on (.-stdout child) "data" (fn [d] (swap! out str (str d))))
          (.on child "error" (fn [_err] (resolve nil)))

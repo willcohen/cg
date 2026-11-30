@@ -185,7 +185,7 @@
   (let [^js channel (:runtime/output-channel @!state)
         file-path (.. document -uri -fsPath)
         cwd       (modules/bb-root-for-document document)
-        [prog args] (dev-shell/spawn-args js/process.env cwd
+        [prog args] (dev-shell/spawn-args js/process.platform js/process.env cwd
                                           (if model
                                             ["bb" "run" file-path "--model" model]
                                             ["bb" "run" file-path]))
@@ -195,7 +195,8 @@
                           #js {:cwd cwd
                                :env (js/Object.assign #js {} js/process.env
                                                       #js {:CG_TRACE_DIR "tmp/cg-traces"})
-                               :stdio #js ["pipe" "pipe" "pipe"]})
+                               :stdio #js ["pipe" "pipe" "pipe"]
+                               :windowsHide true})
         cleanup   (atom nil)
         post      (fn [msg] (run-status/post-to! !state panel msg))]
     (.show channel true)

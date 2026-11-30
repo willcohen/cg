@@ -142,6 +142,19 @@
   #?(:clj (doseq [^File f (reverse (file-seq (File. ^String dir)))] (.delete f))
      :cljs (fs/rmSync dir #js {:recursive true :force true})))
 
+;; On Node, a path that is not a file from the working folder loads from the
+;; cg package, two folders above src/cg/run.mjs.
+#?(:cljs
+   (deftest a-path-that-is-not-a-file-loads-from-the-package
+     (let [dir (temp-dir)
+           cwd (js/process.cwd)]
+       (js/process.chdir dir)
+       (after (.finally (run/load-module "test/fixtures/modules/mod_res.cg")
+                        (fn [] (js/process.chdir cwd) (delete-dir! dir)))
+              (fn [info]
+                (is (= "test.mod-res" (str (:ns-name info))))
+                (is (= "resource" (run/eval-cg "(require '[test.mod-res :as res]) res/origin"))))))))
+
 ;; A module that fails to load must run again on the next load: when its
 ;; dep is missing, and when its text does not compile.
 (deftest a-module-that-fails-on-a-missing-dep-loads-again

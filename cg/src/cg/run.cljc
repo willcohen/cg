@@ -2231,13 +2231,15 @@
 #?(:cljs
    (defn- module-file
      "The file of the module `path` on Node: in the working folder, else in
-      the cg package, one level above dist/cg.mjs or two above src/cg/."
+      the cg package, one level above dist/cg.mjs or two above src/cg/. On
+      win32 it removes the slash of /C:/."
      [path]
      (or (some (fn [p] (when (util/file-exists? p) p))
                (cons path
                      (map (fn [up]
-                            (js/decodeURIComponent
-                             (.-pathname (js/URL. (str up path) js/import.meta.url))))
+                            (.replace (js/decodeURIComponent
+                                       (.-pathname (js/URL. (str up path) js/import.meta.url)))
+                                      #"^/([A-Za-z]:)" "$1"))
                           ["../" "../../"])))
          path)))
 

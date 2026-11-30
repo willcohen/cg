@@ -16,11 +16,12 @@
 (defn- default-grammar
   "The grammar wasm of @yogthos/tree-sitter-clojure, resolved as a module
    import resolves: through node_modules on Node, through the importmap in
-   a browser. web-tree-sitter reads a Node path with fs, not a file: URL."
+   a browser. web-tree-sitter reads a Node path with fs, not a file: URL.
+   On win32 it removes the slash of /C:/."
   []
   (let [url (.resolve js/import.meta "@yogthos/tree-sitter-clojure/tree-sitter-clojure.wasm")]
     (if (.startsWith url "file:")
-      (js/decodeURIComponent (.-pathname (js/URL. url)))
+      (.replace (js/decodeURIComponent (.-pathname (js/URL. url))) #"^/([A-Za-z]:)" "$1")
       url)))
 
 (defn- ^:async do-init!

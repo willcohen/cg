@@ -13,9 +13,10 @@
 
 (defn spawn-args
   "#js [program args] that run `argv` through a login shell and `direnv exec`
-   in `dir`. In the dev shell already, `argv` runs as it is."
-  [env dir argv]
-  (if (or (aget env "IN_NIX_SHELL") (aget env "DIRENV_DIR"))
+   in `dir`. In the dev shell or on win32, `argv` runs as it is."
+  [platform env dir argv]
+  (if (or (= "win32" platform)
+          (aget env "IN_NIX_SHELL") (aget env "DIRENV_DIR"))
     #js [(first argv) (into-array (rest argv))]
     #js [(or (aget env "SHELL") "/bin/zsh")
          #js ["-lc" (str "exec direnv exec " (sh-quote dir) " "

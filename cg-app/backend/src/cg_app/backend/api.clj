@@ -469,7 +469,7 @@
           ;; Bind the entry filename (basename) for the eval. A module file can
           ;; then tell, through cg.run/session-file, whether it is the opened
           ;; file or a load-module dependency.
-          _ (binding [run/*session-file* (last (str/split label #"/"))]
+          _ (binding [run/*session-file* (last (str/split label #"[/\\]"))]
               (run/eval-cg* ctx (str "(do " code ")")))
           vars (user-vars ctx)]
       (log/info "Loaded" label "- found" (count vars) "user vars")

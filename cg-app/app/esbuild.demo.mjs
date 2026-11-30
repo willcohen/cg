@@ -91,7 +91,8 @@ for (const [spec, e] of Object.entries(entries)) {
 }
 if (missing.size > 0) fail('the importmap does not cover: ' + [...missing].join(', '));
 
-let html = readFileSync(join(here, 'public', 'index.html'), 'utf8');
+// A Windows checkout can have CRLF, and the replacements below match \n.
+let html = readFileSync(join(here, 'public', 'index.html'), 'utf8').replaceAll('\r\n', '\n');
 const replace = (from, to) => {
   if (!html.includes(from)) fail('app/public/index.html has no ' + JSON.stringify(from.slice(0, 60)));
   html = html.replace(from, to);

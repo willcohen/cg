@@ -8,7 +8,8 @@
   "cache-root: the cg.cache.dir system property, else CG_CACHE_DIR, else
    $XDG_CACHE_HOME/cg, else ~/.cache/cg. The tests pass the environment as a
    map."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.java.io :as io]
+            [clojure.test :refer [deftest is]]
             [cg.test-runner :refer [with-system-property]]
             [cg.util :as util]))
 
@@ -19,12 +20,12 @@
 
 (deftest the-home-cache-is-the-default
   (with-cache-dir-property nil
-    #(is (= (str (System/getProperty "user.home") "/.cache/cg")
+    #(is (= (str (io/file (System/getProperty "user.home") ".cache" "cg"))
             (util/cache-root {})))))
 
 (deftest xdg-cache-home-comes-before-the-home-cache
   (with-cache-dir-property nil
-    #(is (= "/x/cg" (util/cache-root {"XDG_CACHE_HOME" "/x"})))))
+    #(is (= (str (io/file "/x" "cg")) (util/cache-root {"XDG_CACHE_HOME" "/x"})))))
 
 (deftest cg-cache-dir-comes-before-xdg
   (with-cache-dir-property nil
@@ -36,4 +37,4 @@
 
 (deftest an-empty-value-is-not-set
   (with-cache-dir-property ""
-    #(is (= "/x/cg" (util/cache-root {"CG_CACHE_DIR" "" "XDG_CACHE_HOME" "/x"})))))
+    #(is (= (str (io/file "/x" "cg")) (util/cache-root {"CG_CACHE_DIR" "" "XDG_CACHE_HOME" "/x"})))))

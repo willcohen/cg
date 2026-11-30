@@ -38,6 +38,20 @@
             (pr-str (mapv :qualified (get-in r [:body :vars]))))
         (finally (api/session-delete (req nil)))))))
 
+;; user-vars leaves out a nil var, so `opened` is listed only when
+;; session-file gives the file name.
+(deftest session-file-is-the-file-name-of-a-unix-or-a-windows-path
+  (doseq [filename ["/w/boston.cg" "C:\\w\\boston.cg"]]
+    (let [sid (get-in (api/session-create {}) [:body :session-id])
+          req (fn [body] {:headers {"x-session-id" sid} :body body})
+          r   (api/session-load
+               (req {:code (str "(require '[cg.run :as run])\n"
+                                "(def opened (when (= \"boston.cg\" (run/session-file)) 1))")
+                     :filename filename}))]
+      (try
+        (is (= ["opened"] (mapv :name (get-in r [:body :vars]))) filename)
+        (finally (api/session-delete (req nil)))))))
+
 (deftest health-endpoint-test
   (is (= {:status 200 :body {:status "ok"}}
          (api/health {}))))
