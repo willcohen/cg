@@ -21,10 +21,11 @@
      the registry and module-following in hand. Keeping the head would
      make every registry-resolved bare op read as an unresolved symbol.
 
-   `when-row` is DSL vocabulary, not a var: cg.macros recognises it by
-   symbol at macroexpand time, and the SCI runtime never interns it.
-   Keeping its head in the rewrite would read as an unresolved symbol, so
-   the rewrite drops it and keeps the predicate map plus the body."
+   A rung holds a predicate map and op-forms. cg.macros parses a rung for a
+   head with the name `when-row`, in any namespace, and for `when` or
+   `filter` with a predicate map. The rewrite keeps a head that resolves to
+   cg.run, as for a qualified op-head, and drops each other head. It keeps
+   the predicate map and rewrites each body form as an op-form."
   (:require [clj-kondo.hooks-api :as api]))
 
 (declare rewrite-op-form)
@@ -38,17 +39,23 @@
         (let [s (api/sexpr h)]
           (when (symbol? s) s))))))
 
-(def ^:private when-row-heads '#{when-row cg.run/when-row run/when-row})
+(defn- rung? [node head]
+  (or (= "when-row" (name head))
+      (and (contains? '#{when filter} head)
+           (api/map-node? (second (:children node))))))
 
 (defn- rewrite-when-row-op-form
   "(when-row pred-map op-form...) in op-form position ->
-   (do pred-map rewritten-op-forms...). The body forms are themselves
-   op-forms (the threading value is implicit), so they recurse."
-  [node]
-  (let [[_head & body] (:children node)]
+   (do pred-map rewritten-op-forms...), with the head first when it
+   resolves to cg.run. The body forms are themselves op-forms (the threading
+   value is implicit), so they recurse."
+  [node head]
+  (let [[h & body] (:children node)]
     (with-meta
       (api/list-node
-       (list* (api/token-node 'do) (map rewrite-op-form body)))
+       (list* (api/token-node 'do)
+              (concat (when (= 'cg.run (:ns (api/resolve {:name head}))) [h])
+                      (map rewrite-op-form body))))
       (meta node))))
 
 (defn- rewrite-op-form
@@ -58,7 +65,7 @@
   (let [head (node-head node)]
     (cond
       (nil? head) node
-      (contains? when-row-heads head) (rewrite-when-row-op-form node)
+      (rung? node head) (rewrite-when-row-op-form node head)
       :else
       (let [children (:children node)
             kept (if (namespace head) children (rest children))

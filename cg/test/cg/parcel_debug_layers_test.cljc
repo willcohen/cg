@@ -52,11 +52,13 @@
     (testing "each is a materialized dataset (EmittedVarsAreMaterializedDatasets)"
       (is (ds/dataset? (:debug-edges layers)))
       (is (ds/dataset? (:debug-envelope layers)))
-      (is (ds/dataset? (:debug-boundary layers))))
+      (is (ds/dataset? (:debug-boundary layers)))
+      (is (ds/dataset? (:debug-setbacks layers))))
     (testing "geometry stays EPSG:2249, tagged so /api/data reprojects to 4326"
       (is (= "EPSG:2249" (:crs (meta (:debug-edges layers)))))
       (is (= "EPSG:2249" (:crs (meta (:debug-envelope layers)))))
-      (is (= "EPSG:2249" (:crs (meta (:debug-boundary layers))))))))
+      (is (= "EPSG:2249" (:crs (meta (:debug-boundary layers)))))
+      (is (= "EPSG:2249" (:crs (meta (:debug-setbacks layers))))))))
 
 ;; String column names, because the map styler keys on "category".
 #?(:clj
@@ -67,17 +69,17 @@
        (is (thrown? Exception
                     (run/eval-cg "(require '[cg.parcel :as parcel]) (parcel/debug-layer-builders [])"))))))
 
-#?(:clj
-   (deftest debug-setback-labels-read-the-units
-     (let [layers (run/eval-cg
-                   "(require '[cg.parcel :as parcel] '[cg.feature :as f])
+(deftest debug-setback-labels-read-the-units
+  (let [layers (run/eval-cg
+                "(require '[cg.parcel :as parcel] '[cg.feature :as f])
                  (parcel/debug-layers
                   [{:parcel-id \"S-2\"
                     :main-building {:geometry (f/polygon [[40 30] [60 30] [60 50] [40 50] [40 30]])}
                     :edges [{:edge (f/linestring [[0 0] [100 0]]) :edge-type :front :setback 30.0}]}]
                   \"EPSG:3857\" {:length \"m\"})")
-           labels (vec (ds/column (:debug-setbacks layers) "label"))]
-       (is (= ["30.0 m"] labels) "the label takes the length unit of the caller"))))
+        labels (vec (ds/column (:debug-setbacks layers) "label"))]
+    ;; JS prints 30.0 as "30".
+    (is (= [#?(:clj "30.0 m" :cljs "30 m")] labels) "the label takes the length unit of the caller")))
 
 (deftest debug-edges-carries-category-and-identity
   (let [layers (emit)
@@ -151,8 +153,7 @@
       (is (contains? cols "label"))
       (is (contains? cols "category"))
       (is (contains? cols "parcel-id"))
-      ;; JS prints 30.0 as "30".
-      #?(:clj (is (= #{"30.0 ft" "40.0 ft"} (set (ds/column sb "label")))))
+      (is (= #?(:clj #{"30.0 ft" "40.0 ft"} :cljs #{"30 ft" "40 ft"}) (set (ds/column sb "label"))))
       (is (= #{"front" "side"} (set (ds/column sb "category")))))
     (testing "each row has a materialized indicator geometry"
       (is (every? some? (ds/column sb :geometry))))))

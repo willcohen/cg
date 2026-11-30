@@ -15,6 +15,7 @@
             [cg.macros :refer [item-> coll->]]
             [cg.geo :as geo]
             [cg.trace :as trace]
+            [charred.api :as charred]
             [ring.core.protocols :as protocols]))
 
 (set! *warn-on-reflection* true)
@@ -315,6 +316,51 @@
        "\"base_crs\":{\"type\":\"GeographicCRS\",\"name\":\"NAD83\","
        "\"id\":{\"authority\":\"EPSG\",\"code\":4326}},"
        "\"id\":{\"authority\":\"EPSG\",\"code\":2249}}"))
+
+;; A PROJJSON map has no [:properties :name], which the crs member of a
+;; GeoJSON file has.
+(deftest data-var-reprojects-a-dataset-whose-crs-is-a-projjson-map
+  (let [sid (get-in (api/session-create {}) [:body :session-id])
+        req (fn [body] {:headers {"x-session-id" sid} :body body})
+        crs (charred/read-json (geo/crs->projjson "EPSG:2249") :key-fn keyword)]
+    (try
+      (api/session-load
+       (req {:code (str "(require '[cg.dataset :as ds] '[cg.feature :as f])\n"
+                        "(def pts (vary-meta (ds/->dataset [{:id 1 :geometry (f/point 775087.6 2956520.1)}])"
+                        " assoc :crs " (pr-str crs) "))")
+             :filename "crs.cg"}))
+      (let [[x y] (get-in (api/data-var (assoc (req {}) :path-params {:var "pts"}))
+                          [:body :features 0 :geometry :coordinates])]
+        (is (< -72 x -70) "the longitude of a point in Boston")
+        (is (< 42 y 43) "the latitude"))
+      (finally (api/session-delete (req nil))))))
+
+;; ds/geojson->dataset puts the crs member of the file on each geometry. PROJ
+;; cannot read the member itself.
+(deftest data-var-reads-the-crs-member-of-a-geojson-file
+  (let [sid (get-in (api/session-create {}) [:body :session-id])
+        req (fn [body] {:headers {"x-session-id" sid} :body body})
+        served (fn [crs [x y]]
+                 (api/session-load
+                  (req {:code (str "(require '[cg.dataset :as ds])\n(def pts (ds/geojson->dataset "
+                                   (pr-str (charred/write-json-str
+                                            {:type "FeatureCollection" :crs crs
+                                             :features [{:type "Feature" :properties {:id 1}
+                                                         :geometry {:type "Point" :coordinates [x y]}}]}))
+                                   " false))")
+                        :filename "crs.cg"}))
+                 (let [r (api/data-var (assoc (req {}) :path-params {:var "pts"}))]
+                   [(:status r) (get-in r [:body :features 0 :geometry :coordinates])]))]
+    (try
+      (let [[status [x y]] (served {:type "EPSG" :properties {:code 2249}} [775087.6 2956520.1])]
+        (is (= 200 status))
+        (is (< -72 x -70) "an EPSG member names the CRS of the points")
+        (is (< 42 y 43)))
+      (is (= [200 [-71.06 42.36]]
+             (served {:type "link" :properties {:href "https://example.com/crs" :type "proj4"}}
+                     [-71.06 42.36]))
+          "a link member names no CRS, and the rows go out as they are")
+      (finally (api/session-delete (req nil))))))
 
 (deftest crs-4326?-reads-only-the-top-level-id
   (let [crs-4326? #'api/crs-4326?]

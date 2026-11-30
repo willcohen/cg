@@ -894,117 +894,43 @@
                  (geometry geom))]
          (.getNumPoints g)))))
 
-#?(:clj
-   (do
-     (defn point?
-       "Check if geometry is a Point."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.Point g)))
+(defn- geometry-type
+  "The type name of the geometry of `geom`, or nil when it has none."
+  [geom]
+  (when-let [^Geometry g (geometry geom)]
+    (.getGeometryType g)))
 
-     (defn linestring?
-       "Check if geometry is a LineString."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.LineString g)))
+(defn point?
+  "Check if geometry is a Point."
+  [geom]
+  (= "Point" (geometry-type geom)))
 
-     (defn polygon?
-       "Check if geometry is a Polygon."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.Polygon g)))
+(defn linestring?
+  "Check if geometry is a LineString."
+  [geom]
+  (= "LineString" (geometry-type geom)))
 
-     (defn multi-point?
-       "Check if geometry is a MultiPoint."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.MultiPoint g)))
+(defn polygon?
+  "Check if geometry is a Polygon."
+  [geom]
+  (= "Polygon" (geometry-type geom)))
 
-     (defn multi-linestring?
-       "Check if geometry is a MultiLineString."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.MultiLineString g)))
+(defn multi-point?
+  "Check if geometry is a MultiPoint."
+  [geom]
+  (= "MultiPoint" (geometry-type geom)))
 
-     (defn multi-polygon?
-       "Check if geometry is a MultiPolygon."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.MultiPolygon g)))
+(defn multi-linestring?
+  "Check if geometry is a MultiLineString."
+  [geom]
+  (= "MultiLineString" (geometry-type geom)))
 
-     (defn geometry-collection?
-       "Check if geometry is a GeometryCollection."
-       [geom]
-       (let [^org.locationtech.jts.geom.Geometry g (if (is-geometry? geom)
-                                                     geom
-                                                     (geometry geom))]
-         (instance? org.locationtech.jts.geom.GeometryCollection g))))
-   :cljs
-   (do
-     (defn point?
-       "Check if geometry is a Point."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "Point")))
+(defn multi-polygon?
+  "Check if geometry is a MultiPolygon."
+  [geom]
+  (= "MultiPolygon" (geometry-type geom)))
 
-     (defn linestring?
-       "Check if geometry is a LineString."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "LineString")))
-
-     (defn polygon?
-       "Check if geometry is a Polygon."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "Polygon")))
-
-     (defn multi-point?
-       "Check if geometry is a MultiPoint."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "MultiPoint")))
-
-     (defn multi-linestring?
-       "Check if geometry is a MultiLineString."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "MultiLineString")))
-
-     (defn multi-polygon?
-       "Check if geometry is a MultiPolygon."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "MultiPolygon")))
-
-     (defn geometry-collection?
-       "Check if geometry is a GeometryCollection."
-       [geom]
-       (let [g (if (is-geometry? geom)
-                 geom
-                 (geometry geom))]
-         (= (.getGeometryType g) "GeometryCollection")))))
+(defn geometry-collection?
+  "Check if geometry is a GeometryCollection."
+  [geom]
+  (= "GeometryCollection" (geometry-type geom)))
