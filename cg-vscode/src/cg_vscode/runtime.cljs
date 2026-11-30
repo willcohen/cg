@@ -253,12 +253,9 @@
             (.then (fn [{:keys [result error]}]
                      (if error
                        (.appendLine channel (str "CG: Eval (JVM) error: " error))
-                       (let [vars (:vars result)
-                             files (:files result)]
+                       (let [vars (:vars result)]
                          (.appendLine channel
-                                      (str "CG: Eval (JVM) ok — "
-                                           (count files) " file(s), "
-                                           (count vars) " var(s)"))
+                                      (str "CG: Eval (JVM) ok — " (count vars) " var(s)"))
                          (doseq [v vars]
                            (.appendLine channel
                                         (str "  " (:qualified v)
