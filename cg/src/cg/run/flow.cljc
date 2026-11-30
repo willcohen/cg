@@ -26,6 +26,11 @@
   [flow-name id]
   (str flow-name "__" (if (keyword? id) (name id) (str id))))
 
+(defn- out-count [result]
+  (let [out (second result)]
+    (when (map? out)
+      (reduce + 0 (map count (vals out))))))
+
 #?(:clj
    (defn instrument-flow-step
      "Wrap the step fn `step-fn` to emit `proc-start`, `proc-complete` and
@@ -41,12 +46,10 @@
           (try
             (let [result (step-fn state in-id msg)
                   t1 (System/currentTimeMillis)
-                  out (second result)
-                  out-count (when (map? out)
-                              (reduce + 0 (map count (vals out))))]
+                  n (out-count result)]
               (trace/emit! "proc-complete"
                            (cond-> {:pid pid :ms (- t1 t0)}
-                             out-count (assoc :out-count out-count)))
+                             n (assoc :out-count n)))
               result)
             (catch Throwable e
               (let [t1 (System/currentTimeMillis)]
@@ -67,12 +70,10 @@
        ([state in-id msg]
         (let [t0 (js/Date.now)
               complete! (fn [result]
-                          (let [out (second result)
-                                out-count (when (map? out)
-                                            (reduce + 0 (map count (vals out))))]
+                          (let [n (out-count result)]
                             (trace/emit! "proc-complete"
                                          (cond-> {:pid pid :ms (- (js/Date.now) t0)}
-                                           out-count (assoc :out-count out-count)))))
+                                           n (assoc :out-count n)))))
               error! (fn [e]
                        (trace/emit! "proc-error"
                                     {:pid pid :ms (- (js/Date.now) t0)
@@ -93,16 +94,12 @@
               (trace/set-step-pid! nil))))))))
 
 (defn make-process
-  "flow/process for `step-fn`, with the :workload and :compute-timeout-ms of
-   its describe map as opts."
+  "flow/process for `step-fn`, with the :compute-timeout-ms of its describe map
+   as opts."
   [step-fn]
-  (let [desc (step-fn)
-        opts (cond-> {}
-               (:workload desc) (assoc :workload (:workload desc))
-               (:compute-timeout-ms desc) (assoc :compute-timeout-ms (:compute-timeout-ms desc)))]
-    (if (seq opts)
-      (flow/process step-fn opts)
-      (flow/process step-fn))))
+  ;; flow/process reads :workload from the describe map, but reads
+  ;; :compute-timeout-ms only from its opts (default 5000 ms).
+  (flow/process step-fn (select-keys (step-fn) [:compute-timeout-ms])))
 
 #?(:cljs
    (defn- chan-queued
@@ -214,29 +211,22 @@
 
                start-time (System/currentTimeMillis)
                results (loop []
-                         (let [elapsed (- (System/currentTimeMillis) start-time)]
+                         (let [elapsed (- (System/currentTimeMillis) start-time)
+                               ;; Read @completed before the poll. A step that
+                               ;; throws puts its error on error-chan before it
+                               ;; reads the next message. Thus the error of a
+                               ;; failed batch is in the chan when eos/eos
+                               ;; completes the sink.
+                               done? @completed
+                               err (async/poll! error-chan)]
                            (cond
-                             ;; A step that throws puts its error on
-                             ;; error-chan before it reads the next message.
-                             ;; Thus the error of a failed batch is in the
-                             ;; chan when eos/eos completes the sink.
-                             @completed
-                             (if-let [err (async/poll! error-chan)]
-                               (throw (flow-error-ex err))
-                               @result-atom)
-
-                             ;; The error check: this clause throws or falls through.
-                             (let [err (async/poll! error-chan)]
-                               (when err
-                                 (throw (flow-error-ex err))))
-                             false
-
+                             err (throw (flow-error-ex err))
+                             done? @result-atom
                              (> elapsed timeout-ms)
                              (throw (ex-info "Flow execution timeout"
                                              {:type :timeout
                                               :timeout-ms timeout-ms
                                               :elapsed-ms elapsed}))
-
                              :else
                              (do
                                (Thread/sleep 100)
