@@ -247,6 +247,9 @@
              {:results results :flow flow-obj}
              results))
          (catch Throwable e
+           ;; Stop the procs, because a proc can own a thread that fetches
+           ;; into an in-port.
+           (try (flow/stop flow-obj) (catch Throwable _ nil))
            (trace/emit! "flow-error"
                         {:flow flow-name
                          :ms (- (System/currentTimeMillis) flow-t0)
@@ -283,6 +286,10 @@
                           (resolve* v))
                 reject (fn [e]
                          ((:stop! watch))
+                         ;; Stop the procs on each error, also a timeout,
+                         ;; because a proc can own a producer that fetches
+                         ;; into an in-port.
+                         (flow/stop flow-obj)
                          (trace/emit! "flow-error"
                                       {:flow flow-name
                                        :ms (- (js/Date.now) flow-t0)
@@ -323,9 +330,7 @@
                                                 ;; loop continues. Without this poll, an op that
                                                 ;; throws gives a silent hang until the timeout.
                                                 (some? err)
-                                                (do
-                                                  (flow/stop flow-obj)
-                                                  (reject (flow-error-ex err)))
+                                                (reject (flow-error-ex err))
 
                                                 (> elapsed timeout-ms)
                                                 (reject (ex-info "Flow execution timeout"

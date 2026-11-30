@@ -52,6 +52,8 @@
        "test/cg/run/when_row_runtime_test.cljc"
        "test/cg/run/per_row_dispatch_test.cljc"
        "test/cg/run/param_order_test.cljc"
+       "test/cg/run/flow_timeout_test.cljc"
+       "test/cg/cli_file_test.cljc"
        "test/cg/eval_destructuring_test.cljc"
        "test/cg/run/op_rung_test.cljc"
        "test/cg/op_eval_test.cljc"

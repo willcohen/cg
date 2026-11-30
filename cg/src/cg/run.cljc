@@ -1795,7 +1795,12 @@
                              (file-ns-prefix text))
                     :cljs (if (re-find #"^\s*(?:;[^\n]*\n\s*)*\(ns\s" text)
                             (await (load-entry-module! text (:file opts)))
-                            (do (eval-cg text) nil)))
+                            ;; As load-entry-module! does: run/script-file names the file.
+                            (do (set! *script-file* (:file opts))
+                                (try
+                                  (eval-cg text)
+                                  nil
+                                  (finally (set! *script-file* nil))))))
          nm (or (:model opts)
                 (last #?(:clj (model-names text opts)
                          :cljs (await (model-names text opts)))))]
