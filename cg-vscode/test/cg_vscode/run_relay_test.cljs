@@ -22,28 +22,25 @@
     (is (= "cg/trace-event" (aget trace "type")))
     (is (identical? evt (aget trace "event")))))
 
-(deftest a-run-with-a-layer-ends-with-a-line-and-a-success
-  (let [msgs (relay/canvas-messages #js {:type "cg/run-result" :ok true :count 2
-                                         :mapped true :layer "drawn"} file)]
+(deftest a-run-ends-with-a-line-and-a-success
+  (let [msgs (relay/canvas-messages #js {:type "cg/run-ended" :outcome "success" :count 2
+                                         :layer "drawn"} file)]
     (is (= ["cg/run-output" "cg/run-ended"] (types msgs)))
-    (is (= "ran on the JS backend: 2 results, map layer cgdata-drawn in the CG Map tab\n"
-           (aget (first msgs) "text")))
     (is (= "success" (aget (second msgs) "outcome")))
-    (is (= 2 (aget (second msgs) "count")))))
-
-(deftest a-run-with-no-layer-ends-with-a-success
-  (let [msgs (relay/canvas-messages #js {:type "cg/run-result" :ok true :count 1 :mapped false} file)]
-    (is (= ["cg/run-output" "cg/run-ended"] (types msgs)))
-    (is (= "ran on the JS backend: 1 result, no map layer\n" (aget (first msgs) "text")))))
+    (is (= 2 (aget (second msgs) "count"))))
+  (doseq [[end line] [[{:count 2 :layer "drawn"}
+                       "ran on the JS backend: 2 results, map layer cgdata-drawn in the CG Map tab\n"]
+                      [{:count 1} "ran on the JS backend: 1 result, no map layer\n"]]]
+    (is (= line (aget (first (relay/canvas-messages (assoc end :type "cg/run-ended" :outcome "success")
+                                                    file))
+                      "text")))))
 
 (deftest a-failed-run-gives-the-message-of-the-error
-  (let [[m] (relay/canvas-messages #js {:type "cg/run-error" :error "boom"} file)]
-    (is (= "cg/run-error" (aget m "type")))
-    (is (= "boom" (aget m "message")))))
+  (let [msg #js {:type "cg/run-error" :message "boom"}]
+    (is (identical? msg (first (relay/canvas-messages msg file))))))
 
 (deftest the-other-map-messages-give-nothing
-  (doseq [t ["cg/ready" "cg/map-ready" "cg/layers-rendered" "cg/viewport-settled" "cg/map-error"
-             "cg/csp-violation"]]
+  (doseq [t ["cg/ready" "cg/viewport-settled" "cg/map-error"]]
     (is (= [] (relay/canvas-messages #js {:type t} file)) t)))
 
 (.then (js/Promise.resolve (t/run-tests)) #(js/process.exit (if (t/successful? %) 0 1)))

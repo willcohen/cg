@@ -42,7 +42,7 @@
        "error"          "var(--vscode-errorForeground)"
        "font-mono"      "var(--vscode-editor-font-family)"})
 
-(defn- emit-token-css
+(defn emit-token-css
   "Render a JS map of {key value} into `    --<prefix><key>: <value>;` lines."
   [prefix ^js js-obj]
   (->> (js/Object.entries js-obj)

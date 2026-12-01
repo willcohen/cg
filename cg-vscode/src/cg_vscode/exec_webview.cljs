@@ -9,6 +9,7 @@
    and shows its dataset output on a MapLibre map."
   (:require ["vscode" :as vscode]
             ["path" :as path]
+            [cg-vscode.asset-server :as asset-server]
             [cg-vscode.exec-html :as exec-html]
             [cg-vscode.extension.lifecycle :as lc]
             [cg-vscode.extract :as extract]
@@ -32,13 +33,11 @@
 ;; A newer viewport refetch supersedes one in flight.
 (defonce ^:private !refetch-gen (atom 0))
 
-(defn- resolve-dirs
-  "The absolute paths of the shared cg-app public dir, the wasmts dist dir and
-   the dir of the clojure grammar, relative to the fsPath of the extension."
-  [^js extension-uri]
+(defn- resolve-dirs [^js extension-uri]
   (let [repo (path/resolve (.-fsPath extension-uri) "..")]
     {:public-dir (path/join repo "cg-app" "shared" "ui" "public")
      :wasmts-dir (path/join repo "cg" "node_modules" "@wcohen" "wasmts" "dist")
+     :cg-dist-dir (path/join repo "cg" "dist")
      :grammar-dir (path/join repo "cg" "node_modules" "@yogthos" "tree-sitter-clojure")}))
 
 (defn- post-pending! [^js panel]
@@ -245,89 +244,67 @@
   "Handles a message from the webview. The messages of a JS run also go to the
    canvas of its document."
   [!state ^js panel ^js channel ^js msg]
-  (let [t (.-type msg)]
-    (cond
-      (= t "cg/ready")
-      (do (reset! !ready true)
-          (post-pending! panel))
+  (case (.-type msg)
+    "cg/ready"            (do (reset! !ready true)
+                              (post-pending! panel))
+    "cg/read-module"      (answer-module-read! panel msg)
+    "cg/viewport-settled" (handle-viewport-settled! panel channel (.-bbox msg))
+    ("cg/run-started" "cg/trace-event") (relay! !state msg false)
+    "cg/run-ended"        (do (.appendLine channel (str "CG map: run ok — " (.-count msg) " result(s)"
+                                                        (if (.-layer msg)
+                                                          (str ", layer cgdata-" (.-layer msg))
+                                                          ", no map layer (report/scalar/no geometry)")))
+                              (relay! !state msg true))
+    "cg/run-error"        (do (.appendLine channel (str "CG map: run FAILED — " (.-message msg)))
+                              (relay! !state msg true)
+                              (vscode/window.showErrorMessage (str "CG map run failed: " (.-message msg))))
+    ;; Before cg/ready, only the boot failure has no :level, and a run that
+    ;; waits for the boot never starts. A console line of the page has a :level.
+    "cg/map-error"        (if (or @!ready (.-level msg))
+                            (.appendLine channel (str "CG map: page " (or (.-level msg) "error")
+                                                      ": " (.-error msg)))
+                            (do (.appendLine channel (str "CG map: map init FAILED — " (.-error msg)))
+                                (relay! !state #js {:type "cg/run-error"
+                                                    :message (str "the CG Map tab did not start: " (.-error msg))}
+                                        true)))
+    nil))
 
-      (= t "cg/run-started")
-      (relay! !state msg false)
+(defn- serve-html! [^js webview roots port {:keys [public-dir wasmts-dir grammar-dir]}]
+  (let [origin (str "http://localhost:" port)]
+    (set! (.-options webview)
+          #js {:enableScripts true
+               :localResourceRoots #js []
+               :portMapping #js [#js {:webviewPort port :extensionHostPort port}]})
+    (set! (.-html webview)
+          (exec-html/build-html
+           {:asset-uri  (fn [abs] (str origin (asset-server/url-for roots abs)))
+            :csp-source origin
+            :nonce      (lc/make-nonce)
+            :public-dir public-dir
+            :wasmts-dir wasmts-dir
+            :parser-wasm (path/join grammar-dir "tree-sitter-clojure.wasm")}))))
 
-      (= t "cg/read-module")
-      (answer-module-read! panel msg)
-
-      (= t "cg/trace-event")
-      (relay! !state msg false)
-
-      (= t "cg/map-ready")
-      (.appendLine channel (str "CG map: rendered layer cgdata-" (.-layer msg)
-                                " (" (.-count msg) " result(s))"))
-
-      (= t "cg/layers-rendered")
-      (.appendLine channel (str "CG map (JVM): rendered " (.-count msg) " layer(s)"))
-
-      (= t "cg/viewport-settled")
-      (handle-viewport-settled! panel channel (.-bbox msg))
-
-      (= t "cg/run-result")
-      (do (.appendLine channel (str "CG map: run ok — " (.-count msg) " result(s)"
-                                    (if (.-mapped msg)
-                                      (str ", layer cgdata-" (.-layer msg))
-                                      ", no map layer (report/scalar/no geometry)")))
-          (relay! !state msg true))
-
-      (= t "cg/run-error")
-      (do (.appendLine channel (str "CG map: run FAILED — " (.-error msg)))
-          (relay! !state msg true)
-          (vscode/window.showErrorMessage (str "CG map run failed: " (.-error msg))))
-
-      ;; Before cg/ready the page could not load the JS backend, and a run that
-      ;; waits for it never starts.
-      (= t "cg/map-error")
-      (do (.appendLine channel (str "CG map: map init FAILED — " (.-error msg)))
-          (when-not @!ready
-            (relay! !state #js {:type "cg/run-error"
-                                :error (str "the CG Map tab did not start: " (.-error msg))}
-                    true)))
-
-      (= t "cg/csp-violation")
-      (.appendLine channel (str "CG map CSP violation: " (.-directive msg)
-                                " blocked " (.-blocked msg))))))
-
-(defn- build-panel!
-  "Creates the map webview panel beside the active editor, with its asset
-   roots, HTML and message handler. Clears the singleton state on dispose."
-  [!state keep-focus?]
+(defn- build-panel! [!state keep-focus?]
   (let [^js context (:extension/context @!state)
         ^js channel (:runtime/output-channel @!state)
-        ^js ext-uri (.-extensionUri context)
-        {:keys [public-dir wasmts-dir grammar-dir]} (resolve-dirs ext-uri)
+        {:keys [public-dir wasmts-dir grammar-dir cg-dist-dir] :as dirs} (resolve-dirs (.-extensionUri context))
         ^js panel (vscode/window.createWebviewPanel
                    "cg.mapView"
                    "CG Map"
                    #js {:viewColumn vscode/ViewColumn.Beside
                         :preserveFocus (boolean keep-focus?)}
-                   #js {:enableScripts true
-                        :retainContextWhenHidden true
-                        :localResourceRoots
-                        (to-array
-                         [(vscode/Uri.joinPath ext-uri "dist" "webview")
-                          (vscode/Uri.file public-dir)
-                          (vscode/Uri.file wasmts-dir)
-                          (vscode/Uri.file grammar-dir)])})
+                   #js {:retainContextWhenHidden true})
         ^js webview (.-webview panel)
-        asset-uri (fn [abs] (str (.asWebviewUri webview (vscode/Uri.file abs))))]
-    (set! (.-html webview)
-          (exec-html/build-html
-           {:asset-uri  asset-uri
-            :csp-source (.-cspSource webview)
-            :nonce      (lc/make-nonce)
-            :public-dir public-dir
-            :wasmts-dir wasmts-dir
-            :parser-wasm (path/join grammar-dir "tree-sitter-clojure.wasm")}))
+        roots {"public" public-dir "wasmts" wasmts-dir "grammar" grammar-dir}
+        ;; cg.run finds the worker module next to the bundle.
+        server (asset-server/start! roots {"/public/cg-wasmts-handler.mjs"
+                                          (path/join cg-dist-dir "cg-wasmts-handler.mjs")})]
+    (-> server
+        (.then (fn [^js srv] (serve-html! webview roots (.. srv address -port) dirs)))
+        (.catch (fn [^js e] (vscode/window.showErrorMessage (str "CG map: the page did not load: " (.-message e))))))
     (.onDidReceiveMessage webview (fn [^js msg] (handle-message! !state panel channel msg)))
-    (.onDidDispose panel (fn [] (reset! !panel nil) (reset! !ready false)
+    (.onDidDispose panel (fn [] (.then server (fn [^js srv] (.close srv)) (fn [_] nil))
+                          (reset! !panel nil) (reset! !ready false)
                           (reset! !last-run nil) (reset! !run-docs []) (reset! !map-session nil)
                           (reset! !jvm-port nil) (reset! !last-vars nil)
                           (reset! !refetch-gen 0)))

@@ -244,6 +244,18 @@
     (is (= ["cg/run-started" "cg/trace-event" "cg/trace-event" "cg/run-ended"]
            (post-types @!posts)))))
 
+;; A scalar with no JSON text and no string text: route-result! throws.
+(deftest ^:async execute!-posts-run-error-when-route-result-throws
+  (let [!posts (stub-window!)]
+    (reset! loader/cg-module
+            (mock-module (atom []) #js {:n (js/BigInt 1)
+                                        :toString (fn [] (throw (js/Error. "no text")))}))
+    (load-fixture! "js")
+    (await (ex/execute!))
+    (is (= "error" (:status (:exec @state/app-state))))
+    (is (= "cg/run-error" (last (post-types @!posts))) "the run of the canvas ends")
+    (is (= "no text" (aget (last @!posts) "message")))))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)
