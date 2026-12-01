@@ -19,7 +19,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            cg/package-lock.json
+            cg-app/package-lock.json
+            cg-vscode/package-lock.json
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           bb: 1.13.220
@@ -37,6 +41,32 @@ jobs:
         run: cd cg-app && bb test:app
       - name: Test the extension
         run: cd cg-vscode && npm test
+      - name: Run a file on Node
+        run: cd cg && bb node-run examples/simple.cg
+      # npm run dev builds the cg-app part through direnv, which CI does not
+      # have.
+      - name: Build the extension
+        run: |
+          (cd cg-app && bb build:vscode)
+          cd cg-vscode
+          npm run release
+          npm run bundle-webview
+          node -e "require('node:fs').statSync(require('./package.json').main)"
+          test -s ../cg-app/shared/ui/public/cg-map-page.mjs
+      - name: Build the static web app
+        run: cd cg-app && bb build:app-static
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ hashFiles('cg-app/package-lock.json') }}
+      # A probe of the console layout can fail on timing. A second failure
+      # fails the step. No --with-deps, because the runner image has the
+      # libraries of Chrome, and their apt install takes about 3.5 minutes.
+      - name: Run the canvas probes
+        run: |
+          cd cg-app
+          npx playwright install chromium
+          bb probes || bb probes
 
   jvm:
     name: JVM runtime
@@ -58,7 +88,11 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            cg/package-lock.json
+            cg-app/package-lock.json
+            cg-vscode/package-lock.json
       - uses: actions/cache@v6
         with:
           path: |
@@ -66,9 +100,13 @@ jobs:
             ~/.gitlibs
             ~/.clojure/.cpcache
           key: jvm-${{ hashFiles('**/deps.edn') }}
-      # The JVM parser reads its grammar from cg/node_modules.
+      # The JVM parser reads its grammar from cg/node_modules. The extension
+      # suite needs the other two.
       - name: Install the packages
-        run: cd cg && bb npm:install
+        run: |
+          (cd cg && bb npm:install)
+          (cd cg-app && bb setup)
+          (cd cg-vscode && npm ci)
       # .clj-kondo/imports is not tracked, and bb lint does not make it. The
       # class path holds the configs of the deps and of cg's own export.
       - name: Import the clj-kondo configs
@@ -78,11 +116,33 @@ jobs:
           clj-kondo --lint "$cp" --copy-configs --skip-lint
       - name: Lint
         run: cd cg && bb lint
+      - name: Lint the app and the extension
+        run: |
+          (cd cg-app && clj-kondo --lint backend/src test --fail-level error)
+          (cd cg-app/shared/squint && clj-kondo --lint src test --fail-level error)
+          (cd cg-app/app && clj-kondo --lint src test --fail-level error)
+          (cd cg-vscode && clj-kondo --lint src test --fail-level error)
       - name: Test the library
         run: cd cg && bb test
+      - name: Run a file on the JVM
+        run: cd cg && bb run examples/simple.cg
       # The jar copies the parser files from cg/node_modules. This step does
       # not deploy.
       - name: Build the jar
         run: cd cg && bb jar
       - name: Test the backend
         run: cd cg-app && clojure -M:test
+      # The extension suite imports the cg modules.
+      - name: Compile cg
+        run: cd cg && bb squint
+      # backend_jvm_test skips when CG_JVM_PORT is not set, so a skip fails
+      # the step.
+      - name: Test the extension on the backend
+        run: |
+          cd cg-app
+          clojure -M:backend --port-file .cg-backend-port > backend.log 2>&1 &
+          for i in $(seq 1 180); do [ -s .cg-backend-port ] && break; sleep 2; done
+          test -s .cg-backend-port || { cat backend.log; exit 1; }
+          cd ../cg-vscode
+          CG_JVM_PORT=$(cat ../cg-app/.cg-backend-port) npm test | tee test.log
+          if grep -F '[skip]' test.log; then exit 1; fi

@@ -24,11 +24,22 @@ export const squintCompiler = (base) => {
     execFileSync(process.execPath, [cli, 'compile', ...args], { cwd, stdio: 'inherit' });
 };
 
+// A file with no run-tests call exits 0 and prints no "Ran N tests" line.
+// That counts as a failure.
 export const runEach = (mjsFiles) => {
   let failed = 0;
   for (const mjs of mjsFiles) {
     console.log(`\n=== ${mjs} ===`);
-    if (spawnSync(process.execPath, [mjs], { stdio: 'inherit' }).status !== 0) failed++;
+    const r = spawnSync(process.execPath, [mjs], {
+      stdio: ['inherit', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    });
+    process.stdout.write(r.stdout ?? '');
+    if (r.status !== 0) {
+      failed++;
+    } else if (!/^Ran [1-9]\d* tests/m.test(r.stdout ?? '')) {
+      console.error(`${mjs} ran no tests`);
+      failed++;
+    }
   }
   if (failed > 0) {
     console.error(`\n${failed} test file(s) failed`);

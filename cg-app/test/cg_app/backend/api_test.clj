@@ -5,8 +5,7 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg-app.backend.api-test
-  "Integration tests for the backend API endpoints. They run Flow Graphs built
-  from real CG DSL code."
+  "Integration tests for the backend API endpoints."
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.core.async :as async]
             [clojure.string]
@@ -51,16 +50,13 @@
     (poll-result (get-in start [:body :execution-id]))))
 
 (deftest session-vars-list-only-user-vars-test
-  (testing "a loaded file's vars, and none from the cg library namespaces"
-    (let [sid (get-in (api/session-create {}) [:body :session-id])
-          req (fn [body] {:headers {"x-session-id" sid} :body body})
-          r   (api/session-load (req {:code "(def my-model 42)"
-                                      :filename "vars.cg"}))]
-      (try
+  (with-session
+    (fn [sid]
+      (let [r (api/session-load {:headers {"x-session-id" sid}
+                                 :body {:code "(def my-model 42)" :filename "vars.cg"}})]
         (is (= 200 (:status r)))
         (is (= ["my-model"] (mapv :name (get-in r [:body :vars])))
-            (pr-str (mapv :qualified (get-in r [:body :vars]))))
-        (finally (api/session-delete (req nil)))))))
+            (pr-str (mapv :qualified (get-in r [:body :vars]))))))))
 
 ;; user-vars leaves out a nil var, so `opened` is listed only when
 ;; session-file gives the file name.
@@ -114,41 +110,43 @@
     (is (= 2 (get-in response [:body :count])) "first-model reads pts, two points")
     (is (= 1 (#'api/result-count {:a 1 :b 2})) "a map is one result, as on JS")))
 
-(deftest execution-start-returns-id-and-records-result-test
-  (testing "start returns an execution-id immediately; summary lands in the registry"
-    (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
-          response (api/execution-start (mock-request {:code code}))
-          id (get-in response [:body :execution-id])]
-      (is (= 200 (:status response)) (str "body: " (:body response)))
-      (is (string? id))
-      (let [result (poll-result id)]
-        (is (= "complete" (get-in result [:body :status]))
-            (str "body: " (:body result)))
-        (is (= 2 (get-in result [:body :result :count]))
-            "two input points -> two buffered rows")))))
+(deftest session-execution-runs-the-last-model-by-default-test
+  (testing "the last threading-macro binding runs, though a plain def follows it"
+    (with-session
+      (fn [sid]
+        (let [r (session-execution sid {:code two-models-code})]
+          (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
+          (is (= 1 (get-in r [:body :result :count])) "last-model reads pt, one point"))))))
+
+(deftest session-execution-runs-the-model-in-opts-test
+  (with-session
+    (fn [sid]
+      (let [r (session-execution sid {:code two-models-code
+                                      :opts {:model "first-model"}})]
+        (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
+        (is (= 2 (get-in r [:body :result :count])) "first-model reads pts, two points")))))
 
 (deftest execution-start-serializes-409-test
-  (testing "409 while another execution is streaming (trace events are global)"
-    (let [fake-id "test-live-execution"
-          ch (async/chan 1)]
-      (swap! api/executions assoc fake-id
-             {:id fake-id :chan ch :status :running})
-      (try
-        (let [response (api/execution-start (mock-request {:code "(ignored)"}))]
-          (is (= 409 (:status response)))
-          (is (= fake-id (get-in response [:body :live-execution-id]))))
-        (finally
-          (swap! api/executions dissoc fake-id)
-          (async/close! ch))))))
+  (with-session
+    (fn [sid]
+      (let [fake-id "test-live-execution"
+            ch (async/chan 1)]
+        (swap! api/executions assoc fake-id {:id fake-id :chan ch :status :running})
+        (try
+          (let [response (api/execution-start {:headers {"x-session-id" sid}
+                                               :body {:code "(ignored)"}})]
+            (is (= 409 (:status response)))
+            (is (= fake-id (get-in response [:body :live-execution-id]))))
+          (finally
+            (swap! api/executions dissoc fake-id)
+            (async/close! ch)))))))
 
 (deftest execution-start-failure-recorded-test
-  (testing "a failing execution records :failed with the error, and ends the stream"
-    (let [response (api/execution-start (mock-request {:code "(+ 1 1)"}))
-          id (get-in response [:body :execution-id])
-          result (poll-result id)]
-      (is (= 200 (:status response)))
-      (is (= "failed" (get-in result [:body :status])))
-      (is (re-find #"model binding" (get-in result [:body :result :error]))))))
+  (with-session
+    (fn [sid]
+      (let [result (session-execution sid {:code "(+ 1 1)"})]
+        (is (= "failed" (get-in result [:body :status])))
+        (is (re-find #"model binding" (get-in result [:body :result :error])))))))
 
 (def ^:private layer-models-code
   "(require '[cg.dataset :as ds])
@@ -211,65 +209,55 @@
         (is (= ["boston.cg" "boston.cg"] (run/eval-cg* (:sci-ctx (get @api/sessions sid)) "opened")))))))
 
 (deftest execution-trace-sse-stream-test
-  (testing "SSE stream carries proc events and terminates with the execution-ended sentinel"
-    (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
-          start (api/execution-start (mock-request {:code code}))
-          id (get-in start [:body :execution-id])
-          trace-response (api/execution-trace {:path-params {:id id}})
-          baos (java.io.ByteArrayOutputStream.)]
-      (is (= 200 (:status trace-response)))
-      (is (= "text/event-stream" (get-in trace-response [:headers "Content-Type"])))
-      ;; Blocks until the sentinel closes the stream.
-      (protocols/write-body-to-stream (:body trace-response) trace-response baos)
-      (let [out (.toString baos "UTF-8")
-            frames (re-seq #"data: \{[^\n]*\}" out)]
-        (is (seq frames) "at least one SSE data frame")
-        (is (some #(re-find #"\"kind\":\"proc-start\"" %) frames) (str "frames: " (count frames)))
-        (is (some #(re-find #"\"kind\":\"proc-complete\"" %) frames))
-        (is (re-find #"\"kind\":\"execution-ended\"" (last frames))
-            "sentinel is the final frame")
-        (is (re-find #"\"outcome\":\"success\"" (last frames)))))))
-
-(deftest session-execution-sends-its-output-test
   (with-session
     (fn [sid]
-      (let [code (str layer-models-code "\n(println \"hello from the run\")")
+      (let [code (str "(println \"hello from the run\")\n"
+                      (slurp "app/probes/fixtures/exec-buffer.cg"))
             start (api/execution-start {:headers {"x-session-id" sid} :body {:code code}})
             id (get-in start [:body :execution-id])
             trace-response (api/execution-trace {:path-params {:id id}})
             baos (java.io.ByteArrayOutputStream.)]
+        (is (= "text/event-stream" (get-in trace-response [:headers "Content-Type"])))
+        ;; Blocks until the sentinel closes the stream.
         (protocols/write-body-to-stream (:body trace-response) trace-response baos)
-        (is (re-find #"\"kind\":\"output\"[^\n]*hello from the run" (.toString baos "UTF-8")))))))
+        (let [out (.toString baos "UTF-8")
+              frames (re-seq #"data: \{[^\n]*\}" out)]
+          (is (some #(re-find #"\"kind\":\"proc-start\"" %) frames) (str "frames: " (count frames)))
+          (is (some #(re-find #"\"kind\":\"proc-complete\"" %) frames))
+          (is (re-find #"\"kind\":\"execution-ended\"" (last frames)))
+          (is (re-find #"\"outcome\":\"success\"" (last frames)))
+          (is (re-find #"\"kind\":\"output\"[^\n]*hello from the run" out) "the printed text of the run")
+          (is (= 2 (get-in (api/execution-result {:path-params {:id id}}) [:body :result :count]))
+              "two input points -> two buffered rows"))))))
 
 (deftest execution-trace-unknown-id-test
-  (testing "404 for an unknown execution id"
-    (is (= 404 (:status (api/execution-trace {:path-params {:id "nope"}}))))
-    (is (= 404 (:status (api/execution-result {:path-params {:id "nope"}}))))))
+  (is (= 404 (:status (api/execution-trace {:path-params {:id "nope"}}))))
+  (is (= 404 (:status (api/execution-result {:path-params {:id "nope"}})))))
 
 (deftest execution-tap-never-wedges-global-trace-test
-  (testing "overflowing an unconsumed execution tap does not stall the trace mult"
-    ;; A fixed-size tap buffer parks the mult on a full tap, and the global
-    ;; trace stream then stops for the whole process. The tap must slide.
-    (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
-          start (api/execution-start (mock-request {:code code}))
-          id (get-in start [:body :execution-id])]
-      (dotimes [i 5000]
-        (trace/emit! "overflow-probe" {:i i}))
-      (poll-result id)
-      (let [probe (async/chan 8)]
-        (trace/tap-trace probe)
-        (trace/emit! "post-overflow-probe" {})
-        (let [deadline (+ (System/currentTimeMillis) 5000)
-              seen (loop []
-                     (let [[evt _] (async/alts!! [probe (async/timeout 500)])]
-                       (cond
-                         (= "post-overflow-probe" (:kind evt)) :delivered
-                         (> (System/currentTimeMillis) deadline) :timeout
-                         :else (recur))))]
-          (trace/untap-trace probe)
-          (async/close! probe)
-          (is (= :delivered seen)
-              "trace mult wedged: fresh tap never received the probe event"))))))
+  ;; A fixed-size tap buffer parks the mult on a full tap, and the global
+  ;; trace stream then stops for the whole process. The tap must slide.
+  (with-session
+    (fn [sid]
+      (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
+            start (api/execution-start {:headers {"x-session-id" sid} :body {:code code}})
+            id (get-in start [:body :execution-id])]
+        (dotimes [i 5000]
+          (trace/emit! "overflow-probe" {:i i}))
+        (poll-result id)
+        (let [probe (async/chan 8)]
+          (trace/tap-trace probe)
+          (trace/emit! "post-overflow-probe" {})
+          (let [deadline (+ (System/currentTimeMillis) 5000)
+                seen (loop []
+                       (let [[evt _] (async/alts!! [probe (async/timeout 500)])]
+                         (cond
+                           (= "post-overflow-probe" (:kind evt)) :delivered
+                           (> (System/currentTimeMillis) deadline) :timeout
+                           :else (recur))))]
+            (trace/untap-trace probe)
+            (async/close! probe)
+            (is (= :delivered seen))))))))
 
 (def ^:private projjson-4326
   "Trimmed EPSG:4326 PROJJSON. Top-level id is the 4326 code itself."
@@ -346,8 +334,7 @@
     (testing "PROJJSON whose own id is 4326 or CRS84"
       (is (true? (crs-4326? projjson-4326)))
       (is (true? (crs-4326? projjson-crs84)))
-      (is (true? (crs-4326? (clojure.string/replace projjson-4326 "4326" "\"4326\""))))
-      )
+      (is (true? (crs-4326? (clojure.string/replace projjson-4326 "4326" "\"4326\"")))))
 
     (testing "a projected CRS is never 4326, even though its base_crs is"
       ;; A substring match finds the 4326 of the base_crs. The feed then skips
