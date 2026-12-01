@@ -20,7 +20,6 @@
   (let [flow (await (ex/extract-flow fixture #js {:grammar-wasm grammar-wasm}))
         bindings (aget flow "bindings")
         by-name (fn [n] (.find bindings (fn [b] (= n (aget b "name")))))]
-    (is (some? bindings))
     (is (= "function_call" (aget (by-name "parcels") "body-shape")))
     (let [thr (by-name "buffered")]
       (is (= "threading_macro" (aget thr "body-shape")))

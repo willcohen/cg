@@ -6,13 +6,14 @@
 
 (ns cg-vscode.backend-jvm-test
   "jvm-client against a running cg-app backend: the map feed, the debug layers
-   of parcel-debug-smoke.cg and a session run. Set CG_JVM_PORT to the bound
-   port. With no CG_JVM_PORT, each test skips."
+   of parcel-debug-smoke.cg, a session run and the nREPL. Set CG_JVM_PORT to
+   the bound port. With no CG_JVM_PORT, each test skips."
   (:require [cljs.test :as t :refer [deftest is]]
             ["../../src/cg_vscode/runtime/jvm_client.mjs" :as jvm-client]
             ["../../../cg-app/shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             ["../../../cg-app/shared/squint/src/cg_gui/run/js.mjs" :as run-js]
-            ["fs" :as fs]))
+            ["fs" :as fs]
+            ["net" :as net]))
 
 (def ^:private jvm-port
   (let [p (aget (.-env js/process) "CG_JVM_PORT")]
@@ -162,5 +163,22 @@
   (when (await up)
     (is (:expired (await (jvm-client/run-in-session jvm-port "no-such-session"
                                                     #js {:code layer-models} (fn [_] nil)))))))
+
+(defn- accepts? [port]
+  (js/Promise.
+   (fn [resolve _]
+     (let [^js sock (net/connect #js {:host "127.0.0.1" :port port})]
+       (.on sock "connect" (fn [] (.destroy sock) (resolve true)))
+       (.on sock "error" (fn [_] (resolve false)))))))
+
+(deftest ^:async the-repl-of-a-session-starts-one-time
+  (when (await up)
+    (let [sid (await (jvm/create-session send))
+          r1 (await (jvm/start-repl send sid))
+          r2 (await (jvm/start-repl send sid))]
+      (is (pos? (:port r1)) (str "start-repl: " (pr-str r1)))
+      (is (= (:port r1) (:port r2)))
+      (is (await (accepts? (:port r1))) "the nREPL takes a connection")
+      (is (:expired (await (jvm/start-repl send "no-such-session")))))))
 
 (.then (js/Promise.resolve (t/run-tests)) #(js/process.exit (if (t/successful? %) 0 1)))

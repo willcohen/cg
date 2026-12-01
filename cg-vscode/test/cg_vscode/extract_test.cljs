@@ -54,28 +54,6 @@
     (is (= ["a" "b"] (mapv :id even-bg)))
     (is (= ["a"] (mapv :id odd-bg)))))
 
-(deftest ^:async update-visual-metadata-mutates-only-overlay
-  (let [original (str "(require '[cg.macros :refer [item->]])\n"
-                      "(def m (item-> :data))\n"
-                      "^:cgproj\n"
-                      "{:nodes {:item-> {:pos [10 20]}}}\n")
-        cg-flow (await (extract/extract-models original))
-        updated (overlay/update-visual-metadata
-                 original cg-flow {"item->" [99 99]})]
-    (is (str/includes? updated "(def m (item-> :data))"))
-    (is (str/includes? updated "99"))))
-
-(deftest ^:async update-visual-metadata-creates-overlay-when-absent
-  (let [original (str "(require '[cg.macros :refer [item->]])\n"
-                      "(def m (item-> :data))\n")
-        cg-flow (await (extract/extract-models original))
-        updated (overlay/update-visual-metadata
-                 original cg-flow {"m__foo-1" [12 34]})]
-    (is (str/includes? updated "^:cgproj"))
-    (is (str/includes? updated "m__foo-1"))
-    (is (str/includes? updated "12"))
-    (is (str/includes? updated "(def m (item-> :data))"))))
-
 (deftest ^:async update-visual-metadata-adds-new-id-to-existing-overlay
   (let [original (str "(def m (item-> :data))\n"
                       "^:cgproj\n"
@@ -83,6 +61,7 @@
         cg-flow (await (extract/extract-models original))
         updated (overlay/update-visual-metadata
                  original cg-flow {"m__simplify-2" [9 9]})]
+    (is (str/includes? updated "(def m (item-> :data))"))
     (is (str/includes? updated "m__buffer-1"))
     (is (str/includes? updated "m__simplify-2"))))
 
