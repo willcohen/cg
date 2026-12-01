@@ -18,6 +18,7 @@
             ["../../../../shared/squint/src/cg_gui/run/js.mjs" :as run-js]
             ["../../../../shared/squint/src/cg_gui/run/lane.mjs" :as lane]
             ["../../../../shared/squint/src/cg_gui/doc/literal.mjs" :as literal]
+            ["../../../../shared/squint/src/cg_gui/doc/overlay.mjs" :as overlay]
             [cg-app.ui.session :as session]
             [cg-app.ui.execution :as execution]
             [cg-app.ui.settings :as settings]
@@ -82,7 +83,7 @@
     (when flow
       (execution/bus-post! #js {:type "cg/flow"
                   :flow (js/Object.assign
-                         (extract/merge-positions-into-flow flow (state/positions))
+                         (overlay/merge-positions flow (state/positions))
                          #js {:loadId load-n})})
       (execution/bus-post! #js {:type "cg/run-model"
                   :model (or run-model (run-js/model-binding-name flow))}))))
@@ -109,27 +110,30 @@
   (try (.replaceState js/history nil "" (open-url/page-href (.-href js/location) url))
        (catch :default _ nil)))
 
+(defn- load-module!
+  "Imports the cg module, which a run needs, and sets the module status."
+  []
+  (-> (loader/load-cg-module!)
+      (.then (fn [_] (state/set-module-status! "loaded")))
+      (.catch (fn [e]
+                (state/set-module-status! "error")
+                (js/console.warn "cg module load failed (runs disabled):" e)))))
+
 (defn ^:async process-text!
-  "Loads a .cg file: decodes the overlay, parses, follows the loaded modules,
+  "Loads a .cg file: parses it, reads its overlay, follows the loaded modules,
    stores the flow and posts it."
   [filename text]
   (set-page-url! nil)
+  ;; A boot import that failed gets another try. The canvas does not wait for it.
+  (load-module!)
   (try
-    (let [file-pos (try
-                     (let [mod (await (loader/load-cg-module!))]
-                       (state/set-module-status! "loaded")
-                       (loader/overlay-positions (loader/metadata-mod mod) text))
-                     (catch :default e
-                       (state/set-module-status! "error")
-                       (js/console.warn "cg module codec unavailable; rendering without overlay positions:" e)
-                       #js {}))
-          ;; :opaque-blocks makes a form that the parser cannot model show as
+    (let [;; :opaque-blocks makes a form that the parser cannot model show as
           ;; a read-only card.
           flow0 (await (extract/extract-flow text {:grammar-wasm (grammar-wasm-url)
                                                    :opaque-blocks true}))
           flow (await (extract/follow-loaded-modules! flow0 {:grammar-wasm (grammar-wasm-url)}))
           diags (or (aget flow "diagnostics") #js [])]
-      (state/merge-positions! file-pos)
+      (state/merge-positions! (overlay/overlay-positions flow0))
       (state/set-loaded-flow! filename text flow)
       (status/reset-run!)
       (when (pos? (.-length diags))
@@ -639,8 +643,4 @@
   (when-let [url (open-url/url-param (.-search js/location))]
     (open-url! url))
   (state/set-module-status! "loading")
-  (-> (loader/load-cg-module!)
-      (.then (fn [_] (state/set-module-status! "loaded")))
-      (.catch (fn [e]
-                (state/set-module-status! "error")
-                (js/console.warn "cg module load failed (codec/execution degraded):" e)))))
+  (load-module!))

@@ -42,16 +42,6 @@
     :mode       (canvas-html/theme-kind->mode (.-kind vscode/window.activeColorTheme))
     :sprite     (read-brand-text extension-uri "icons.svg")}))
 
-(defn- send-cg-flow-to-webview!
-  "Posts the parsed CgFlow to the webview as {:type \"cg/flow\" :flow <js>}.
-   The ^:cgproj overlay positions go in as :visual {:pos [x y]}."
-  [^js panel cg-flow]
-  (let [merged (extract/merge-overlay-into-cg-flow
-                cg-flow (extract/decoded-overlay cg-flow))]
-    (.. panel -webview
-        (postMessage #js {:type "cg/flow"
-                          :flow merged}))))
-
 (defn- run-model-for
   "The model that Run runs for the document `uri-str`: the canvas pick while
    the flow defines it, else nil. nil runs the last threading-macro binding."
@@ -79,8 +69,11 @@
    of this flow can keep a dragged position."
   [!state ^js panel uri-str cg-flow]
   (when-not (.has closed-panels panel)
-    (swap! !state assoc-in [:editor/overlay-ids uri-str] (extract/overlay-node-ids cg-flow))
-    (send-cg-flow-to-webview! panel cg-flow)
+    (swap! !state assoc-in [:editor/overlay-ids uri-str] (overlay/overlay-node-ids cg-flow))
+    (.. panel -webview
+        (postMessage #js {:type "cg/flow"
+                          :flow (overlay/merge-positions cg-flow
+                                                         (overlay/overlay-positions cg-flow))}))
     (post-run-model! !state panel uri-str cg-flow)))
 
 (defn- extract-and-fan-out!

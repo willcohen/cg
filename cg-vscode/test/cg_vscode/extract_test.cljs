@@ -65,16 +65,6 @@
     (is (str/includes? updated "(def m (item-> :data))"))
     (is (str/includes? updated "99"))))
 
-(deftest ^:async decoded-overlay-shape
-  (let [text (str "(def m (item-> :data))\n"
-                  "^:cgproj\n"
-                  "{:nodes {:item-> {:pos [10 20]}}}\n")
-        cg-flow (await (extract/extract-models text))
-        decoded (extract/decoded-overlay cg-flow)
-        p (first (:positions decoded))]
-    (is (= "item->" (:node-id p)))
-    (is (= {:x 10 :y 20} (:pos p)))))
-
 (deftest ^:async update-visual-metadata-creates-overlay-when-absent
   (let [original (str "(require '[cg.macros :refer [item->]])\n"
                       "(def m (item-> :data))\n")
@@ -96,19 +86,6 @@
     (is (str/includes? updated "m__buffer-1"))
     (is (str/includes? updated "m__simplify-2"))))
 
-(deftest ^:async merge-overlay-into-cg-flow-attaches-visual
-  (let [original (str "(require '[cg.macros :refer [item->]])\n"
-                      "(require '[cg.geo :as geo])\n"
-                      "(def m (item-> :data (geo/buffer 10)))\n"
-                      "^:cgproj\n"
-                      "{:nodes {\"m__buffer-1\" {:pos [7 8]}}}\n")
-        cg-flow (await (extract/extract-models original))
-        overlay (extract/decoded-overlay cg-flow)
-        merged  (extract/merge-overlay-into-cg-flow cg-flow overlay)
-        b       (first (:bindings merged))]
-    (is (= :threading_macro (:body-shape b)))
-    (is (= [7 8] (get-in b [:ops 0 :visual :pos])))))
-
 (deftest ^:async drag-persist-disk-round-trip
   (let [original (str "(require '[cg.macros :refer [item->]])\n"
                       "(require '[cg.geo :as geo])\n"
@@ -117,31 +94,9 @@
         written (overlay/update-visual-metadata
                  original cg-flow {"m__buffer-1" [55 66]})
         cg-flow2 (await (extract/extract-models written))
-        overlay (extract/decoded-overlay cg-flow2)
-        merged  (extract/merge-overlay-into-cg-flow cg-flow2 overlay)
+        merged  (overlay/merge-positions cg-flow2 (overlay/overlay-positions cg-flow2))
         b       (first (:bindings merged))]
     (is (= [55 66] (get-in b [:ops 0 :visual :pos])))))
-
-(deftest merge-overlay-into-cg-flow-loader-branch
-  ;; Pure data: the test does not depend on the body-shape choice of the parser.
-  (let [cg-flow {:bindings [{:name "parcels" :body-shape :function_call
-                             :head-sym "load-shp"}]}
-        overlay {:positions [{:node-id "binding-parcels" :pos {:x 3 :y 4}}]}
-        merged  (extract/merge-overlay-into-cg-flow cg-flow overlay)
-        b       (first (:bindings merged))]
-    (is (= [3 4] (get-in b [:visual :pos])))))
-
-(deftest merge-overlay-into-cg-flow-body-step
-  ;; The position is relative to the call site.
-  (let [cg-flow {:bindings []
-                 :operations [{:name "analyze-parcel"
-                               :body-graph {:nodes [{:id :buffer-1 :fn "geo/buffer"}]
-                                            :edges []}}]}
-        overlay {:positions [{:node-id "analyze-parcel-body__buffer-1"
-                              :pos {:x 41 :y 191}}]}
-        merged  (extract/merge-overlay-into-cg-flow cg-flow overlay)
-        bn      (get-in merged [:operations 0 :body-graph :nodes 0])]
-    (is (= [41 191] (get-in bn [:visual :pos])))))
 
 (deftest ^:async overlay-node-ids-are-the-ids-that-the-merge-reads
   ;; A drag of a thread frame (model-m, op-prep) or of a parameter chip
@@ -154,7 +109,7 @@
                              "(defn ^:op prep [^:table rows]\n"
                              "  (table-> rows (geo/buffer 1)))\n"
                              "(def m (table-> :parcels (geo/buffer width) (prep)))\n")))
-        ids (extract/overlay-node-ids cg-flow)]
+        ids (overlay/overlay-node-ids cg-flow)]
     (is (contains? ids "binding-parcels"))
     (is (contains? ids "m__buffer-1"))
     (is (contains? ids "m__prep-2"))
@@ -171,12 +126,12 @@
                      "  (table-> rows (geo/buffer 1)))\n"
                      "(def m (table-> :parcels (geo/buffer 2) (prep)))\n")
         cg-flow (await (extract/extract-models text))
-        ids     (vec (extract/overlay-node-ids cg-flow))
+        ids     (vec (overlay/overlay-node-ids cg-flow))
         written (overlay/update-visual-metadata
                  text cg-flow
                  (into {} (map-indexed (fn [i id] [id [(* 10 (inc i)) 7]]) ids)))
         flow2   (await (extract/extract-models written))
-        merged  (extract/merge-overlay-into-cg-flow flow2 (extract/decoded-overlay flow2))
+        merged  (overlay/merge-positions flow2 (overlay/overlay-positions flow2))
         found   (concat (keep (fn [b] (get-in b [:visual :pos])) (:bindings merged))
                         (keep (fn [op] (get-in op [:visual :pos]))
                               (mapcat :ops (:bindings merged)))
