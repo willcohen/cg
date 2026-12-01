@@ -12,8 +12,6 @@
             ["../../../cg-app/shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             ["../../../cg-app/shared/squint/src/cg_gui/run/lane.mjs" :as lane]))
 
-(def default-port jvm-client/default-port)
-
 (defn config-runtime []
   (.. vscode/workspace (getConfiguration "cg") (get "runtime" "jvm")))
 
@@ -45,11 +43,10 @@
           (when (and (not (js/isNaN n)) (pos? n)) n)))
       (catch :default _ nil))))
 
-(defn- resolve-jvm-port [!state]
-  (or (read-backend-port !state) default-port))
-
 (defn- check-jvm-reachable [port]
-  (jvm/health? (jvm-client/send-to port 2000)))
+  (if port
+    (jvm/health? (jvm-client/send-to port 2000))
+    (js/Promise.resolve false)))
 
 ;; Outside the dev shell the backend spawns through a login shell, because a
 ;; host started from the Finder or Dock has no nix, direnv or clj on PATH.
@@ -108,7 +105,7 @@
   "Polls until the backend is reachable or `deadline` (epoch ms) passes.
    Returns a boolean."
   [!state deadline]
-  (if (await (check-jvm-reachable (resolve-jvm-port !state)))
+  (if (await (check-jvm-reachable (read-backend-port !state)))
     true
     (if (> (js/Date.now) deadline)
       false
@@ -119,7 +116,7 @@
   "Gives {:reachable :port}, with no error on a failure. `on-stage`, when not
    nil, gets \"start\" and \"done\" around the wait."
   [!state on-stage]
-  (let [port0 (resolve-jvm-port !state)
+  (let [port0 (read-backend-port !state)
         ^js channel (:runtime/output-channel @!state)]
     (if (await (check-jvm-reachable port0))
       {:reachable true :port port0}
@@ -129,7 +126,7 @@
           (.appendLine channel "CG: JVM backend not reachable — starting it (first boot ~1-3 min)...")
           (spawn-backend! !state channel))
         (let [ok (await (wait-for-reachable !state (+ (js/Date.now) backend-spawn-timeout-ms)))
-              port (resolve-jvm-port !state)]
+              port (read-backend-port !state)]
           (when on-stage (on-stage "done"))
           (.appendLine channel (cond
                                  ok (str "CG: JVM backend ready on " port)
@@ -140,19 +137,12 @@
 (defn jvm-choice? []
   (= "jvm" (config-runtime)))
 
-(defn eval-jvm
-  "Evaluates `text` (.cg source) on the JVM REST backend. Returns a Promise of
-   {:result <body>} or {:error <msg>}."
-  [!state text filename]
-  (let [port (resolve-jvm-port !state)]
-    (jvm-client/eval-cg port text filename)))
-
 (defn resolve-map-target
   "Probes the backend, also for an explicit choice, and applies the choice.
    Returns a Promise of {:resolved 'jvm'|'js' :reachable bool :port n}."
   [!state]
   (let [cfg (config-runtime)
-        port (resolve-jvm-port !state)]
+        port (read-backend-port !state)]
     (swap! !state assoc :runtime/choice cfg)
     (-> (check-jvm-reachable port)
         (.then (fn [reachable]

@@ -477,16 +477,13 @@
   (boolean (and flow (pos? (.-length (or (aget flow "bindings") #js []))))))
 
 (defn- run-end-status
-  "The console status for a cg/run-ended message. The bb run subprocess
-   reports an exit code; a backend run reports a result count."
+  "The console status for a cg/run-ended message."
   [^js m]
-  (let [code (aget m "exitCode")
-        n    (aget m "count")]
+  (let [n (aget m "count")]
     (cond
-      (some? code)                 (str "exited " code)
       (= "error" (aget m "outcome")) "failed"
-      (some? n)                    (str "ok, " n " result(s)")
-      :else                        "ok")))
+      (some? n)                      (str "ok, " n " result(s)")
+      :else                          "ok")))
 
 (defn App []
   (let [[received set-received]     (useState nil)

@@ -76,12 +76,6 @@
         (do (stop-clock! !state)
             (draw! !state now))))))
 
-(defn post-to!
-  "Posts the run message `msg` to the canvas `panel` and notes it."
-  [!state ^js panel ^js msg]
-  (when panel (.. panel -webview (postMessage msg)))
-  (note! !state msg))
-
 (defn- clock []
   (.slice (.toTimeString (js/Date.)) 0 8))
 
@@ -127,11 +121,10 @@
       (when (= "cg/run-started" (aget msg "type")) (.show ch true))
       (.append ch text))))
 
-(defn post!
-  "Posts the run message `msg` to the canvas of the document `uri-str`, when
-   that canvas is open, notes it, and adds its line to the CG Run channel."
-  [!state uri-str ^js msg]
-  (post-to! !state (get-in @!state [:editor/panels uri-str]) msg)
+(defn post! [!state uri-str ^js msg]
+  (when-let [^js panel (get-in @!state [:editor/panels uri-str])]
+    (.. panel -webview (postMessage msg)))
+  (note! !state msg)
   (append-to-channel! !state msg))
 
 (defn requested!

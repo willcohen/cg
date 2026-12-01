@@ -20,7 +20,6 @@
 (def routes
   [["/api"
     ["/health" {:get api/health}]
-    ["/execute-code" {:post api/execute-code}]
     ["/execution"
      ["/start" {:post api/execution-start}]
      ["/:id/trace" {:get api/execution-trace}]

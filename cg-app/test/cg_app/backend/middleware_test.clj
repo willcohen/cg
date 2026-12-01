@@ -14,7 +14,6 @@
   [method origin]
   ((middleware/wrap-cors (fn [_] {:status 200 :headers {} :body "ok"}))
    {:request-method method
-    :uri "/api/execute-code"
     :headers (if origin {"origin" origin} {})}))
 
 (deftest a-page-of-a-different-site-is-refused

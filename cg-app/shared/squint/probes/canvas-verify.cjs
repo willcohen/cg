@@ -289,8 +289,7 @@ async function consoleHoldsStill(page, check) {
   check('the console holds still at 700 px', flips <= 1, `flips=${flips}`);
 }
 
-// cg/run-ended has one shape for the two hosts: {outcome, count?, exitCode?}.
-// A backend run gives outcome and count; the bb run subprocess gives exitCode.
+// The console status reads only the outcome and the count of cg/run-ended.
 async function runEndStatus(page, check) {
   await h.sendFlow(page, SIMPLE);
   const status = () => page.evaluate(() => {
@@ -313,14 +312,14 @@ async function runEndStatus(page, check) {
   await page.click('[data-testid="console-show"]');
   await page.waitForTimeout(100);
   const counted = await status();
-  check('a backend run that ends with a count shows "ok, 3 result(s)"',
+  check('a run that ends with a count shows "ok, 3 result(s)"',
     counted === 'ok, 3 result(s)', counted);
 
-  const exited = await endWith({ outcome: 'error', exitCode: 1 });
-  check('a subprocess run shows its exit code', exited === 'exited 1', exited);
+  const failed = await endWith({ outcome: 'error' });
+  check('a run that ends with an error shows "failed"', failed === 'failed', failed);
 
   const bare = await endWith({ outcome: 'success' });
-  check('a backend run with no count shows "ok"', bare === 'ok', bare);
+  check('a run with no count shows "ok"', bare === 'ok', bare);
 }
 
 async function modelSelection(page, check) {

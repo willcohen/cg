@@ -20,7 +20,6 @@
             [charred.api :as charred]
             [clojure.core.async :as async]
             [clojure.string :as str]
-            [clojure.walk :as walk]
             [clojure.tools.logging :as log]
             [ring.core.protocols :as protocols]))
 
@@ -61,20 +60,6 @@
         (if (.exists cg-file)
           (.getAbsolutePath cg-file)
           path)))))
-
-(defonce ^:private default-context-rooted
-  ;; run/run-file evaluates in the default cg.run context, where load-module
-  ;; reads paths against the process cwd. This roots load-module and slurp at
-  ;; the CG project. It calls the host fn, because that keeps the content hash
-  ;; and the load-cycle guard of load-module.
-  (delay
-    ;; ensure-cg-context! is private.
-    (let [env (:env (#'run/ensure-cg-context!))]
-      (swap! env assoc-in [:namespaces 'cg.run 'load-module]
-             (fn [path] (run/load-module (resolve-cg-path path))))
-      (swap! env assoc-in [:namespaces 'clojure.core 'slurp]
-             (fn [path & opts] (apply slurp (resolve-cg-path path) opts)))
-      true)))
 
 (defn- new-session
   "Creates a session with its own SCI context. Overrides load-module and slurp
@@ -237,65 +222,12 @@
   {:status 200
    :body {:status "ok"}})
 
-(defn- deref-if-var
-  "The value of `v` when it is a SCI Var, else `v`. eval-cg of a .cg file that
-   ends with a def returns the Var."
-  [v]
-  (if (instance? sci.lang.Var v) @v v))
-
-(defn- resolve-source-bindings
-  "Adds each missing source-node :data-ref to `bindings`. A named ref resolves
-   in the shared eval context. Any other ref is the data and binds to itself."
-  [flow-graph bindings]
-  (let [refs (->> (:nodes flow-graph)
-                  (filter #(= :source (:type %)))
-                  (keep :data-ref)
-                  (remove #(contains? bindings %)))]
-    (reduce (fn [acc r]
-              (if (or (instance? clojure.lang.Named r) (string? r))
-                (assoc acc r (deref-if-var (run/eval-cg (name r))))
-                (assoc acc r r)))
-            bindings refs)))
-
 (defn- result-count [results]
   (cond
     (ds/dataset? results) (ds/row-count results)
     (sequential? results) (count results)
     (some? results) 1
     :else 0))
-
-(defn- run-request
-  "Runs the model of a request body and returns the results. `code` runs
-   through cg.run/run-file with no overlay. A `flow-graph` runs as it is."
-  [body]
-  (let [opts (walk/keywordize-keys (or (:opts body) {}))]
-    (if-let [code-str (:code body)]
-      (do @default-context-rooted
-          (:result (run/run-file (:code (metadata/split-code-and-metadata code-str)) opts)))
-      (let [fg (walk/keywordize-keys (:flow-graph body))]
-        (when-not (and (map? fg) (seq (:nodes fg)))
-          (throw (ex-info "provide 'code' or a 'flow-graph' with nodes" {})))
-        (run/run-model fg
-                       (resolve-source-bindings fg (walk/keywordize-keys (or (:bindings body) {})))
-                       opts)))))
-
-(defn execute-code
-  "Runs CG code on the JVM and responds with a summary ({:status :count
-  :message}), because JTS geometries are not JSON-serializable."
-  [request]
-  (try
-    (let [results (run-request (:body request))
-          n (result-count results)]
-      (log/info "Execution successful, produced" n "results")
-      {:status 200
-       :body {:status "success"
-              :count n
-              :message (str "Executed successfully, produced " n " result(s)")}})
-    (catch Exception e
-      (log/error e "Failed to execute CG code")
-      {:status 500
-       :body {:error (.getMessage e)
-              :type (-> e class .getName)}})))
 
 (defn- layer-sink
   "The map-layer result in `r`: `r` itself, as a table-> run gives it, or the
@@ -350,15 +282,6 @@
                              l
                              {:model (:model l) :result (wire-result (:model l) (:result l))}))
                    layers)}))
-
-(defn- execution-summary
-  "The result of an execution: a session run of `code`, or, with no session,
-   a run of the request with {:count :message} only."
-  [body sess]
-  (if (and sess (:code body))
-    (run-in-session sess body)
-    (let [n (result-count (run-request body))]
-      {:count n :message (str "Executed successfully, produced " n " result(s)")})))
 
 (defonce executions
   ;; id -> {:id :chan :status (:running, :complete or :failed) :result
@@ -440,12 +363,10 @@
     (binding [*out* out *err* err]
       (f))))
 
-(defn- run-execution!
-  "Body of the execution future: run the request's model, then finish."
-  [id body sess]
+(defn- run-execution! [id body sess]
   (try
     (log/info "Async execution" id "starting")
-    (let [summary (with-run-output #(execution-summary body sess))]
+    (let [summary (with-run-output #(run-in-session sess body))]
       (log/info "Async execution" id "complete," (:count summary) "results")
       (finish-execution! id
                          {:status :complete :result summary}
@@ -459,23 +380,24 @@
                          {:outcome "error" :message (.getMessage e)}))))
 
 (defn execution-start
-  "POST /api/execution/start: runs the request in a future and returns
-   {:execution-id id}. With X-Session-Id, the run is in that session (see
-   run-in-session), and an unknown session gets 404. Only one execution
-   streams at a time; a second gets 409."
+  "POST /api/execution/start: runs the `code` of the body in the session of
+   X-Session-Id (see run-in-session), in a future, and returns
+   {:execution-id id}. A request with no session ID or no `code` gets 400, and
+   an unknown session gets 404. Only one execution streams at a time, and a
+   second gets 409."
   [request]
   (try
     (prune-executions!)
     (let [body (:body request)
-          sess (when (get-session-id request) (get-session! request))
+          sess (get-session! request)
+          _ (when-not (:code body)
+              (throw (ex-info "Provide 'code'" {:status 400})))
           id (str (java.util.UUID/randomUUID))
           ;; The mult waits for each tap. A full fixed buffer with no reader
           ;; blocks the global trace stream for the whole process. A dropped
           ;; event shows as a gap in :seq.
           ch (async/chan (async/sliding-buffer 4096))
-          entry {:id id
-                 :chan ch
-                 :status :running}
+          entry {:id id :chan ch :status :running}
           [_ new] (swap-vals! executions
                               (fn [m] (if (live-execution m) m (assoc m id entry))))]
       (if-not (contains? new id)

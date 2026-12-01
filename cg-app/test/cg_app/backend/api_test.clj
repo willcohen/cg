@@ -20,14 +20,6 @@
 
 (set! *warn-on-reflection* true)
 
-(defn mock-request
-  "Create a mock Ring request with given body."
-  [body]
-  {:request-method :post
-   :uri "/api/execute"
-   :headers {"content-type" "application/json"}
-   :body body})
-
 (defn- with-session [f]
   (let [sid (get-in (api/session-create {}) [:body :session-id])]
     (try (f sid)
@@ -76,18 +68,6 @@
   (is (= {:status 200 :body {:status "ok"}}
          (api/health {}))))
 
-(deftest execute-code-def-ending-cg-file-test
-  (testing "execute-code runs a def-ending .cg file with a trailing ^:cgproj overlay"
-    (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
-          response (api/execute-code (mock-request {:code code}))]
-      (is (= 200 (:status response))
-          (str "body: " (:body response)))
-      (is (= "success" (get-in response [:body :status])))
-      (is (= 2 (get-in response [:body :count]))
-          "two input points -> two buffered rows")
-      (is (not (contains? (:body response) :results))
-          "raw results are not wire-serializable (JTS) and have no consumers"))))
-
 (def ^:private two-models-code
   "(require '[cg.feature :as f] '[cg.geo :as geo])
 (require '[cg.macros :refer [item->]])
@@ -96,19 +76,6 @@
 (def first-model (item-> :pts (geo/centroid)))
 (def last-model (item-> :pt (geo/buffer 1)))
 (def unrelated 42)")
-
-(deftest execute-code-runs-the-last-model-by-default-test
-  (testing "the last threading-macro binding runs, though a plain def follows it"
-    (let [response (api/execute-code (mock-request {:code two-models-code}))]
-      (is (= 200 (:status response)) (str "body: " (:body response)))
-      (is (= 1 (get-in response [:body :count])) "last-model reads pt, one point"))))
-
-(deftest execute-code-runs-the-model-in-opts-test
-  (let [response (api/execute-code (mock-request {:code two-models-code
-                                                  :opts {:model "first-model"}}))]
-    (is (= 200 (:status response)) (str "body: " (:body response)))
-    (is (= 2 (get-in response [:body :count])) "first-model reads pts, two points")
-    (is (= 1 (#'api/result-count {:a 1 :b 2})) "a map is one result, as on JS")))
 
 (deftest session-execution-runs-the-last-model-by-default-test
   (testing "the last threading-macro binding runs, though a plain def follows it"
@@ -192,10 +159,13 @@
         (is (= 2 (count (get gj "features"))))
         (is (empty? (:layers summary)) "only a map-layer model brings the other layers")))))
 
-(deftest session-execution-unknown-session-test
-  (let [r (api/execution-start {:headers {"x-session-id" "no-such-session"}
-                                :body {:code layer-models-code}})]
-    (is (= 404 (:status r)))))
+(deftest execution-start-needs-a-known-session-and-code-test
+  (is (= 400 (:status (api/execution-start {:body {:code "1"}}))))
+  (is (= 404 (:status (api/execution-start {:headers {"x-session-id" "no-such-session"}
+                                            :body {:code "1"}}))))
+  (with-session
+    (fn [sid]
+      (is (= 400 (:status (api/execution-start {:headers {"x-session-id" sid} :body {}})))))))
 
 ;; A run reads its file name with run/session-file. run/script-file gives the
 ;; same name. `opened` is in the session only when the run evaluates there.

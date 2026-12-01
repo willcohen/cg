@@ -6,7 +6,8 @@
 
 (ns cg-vscode.dev-shell
   "Runs a command in the dev shell, because VS Code can start without it and
-   then gives `bb run` a Java that is not GraalVM. No vscode dependency.")
+   then gives `clj -M:backend` a Java that is not GraalVM. No vscode
+   dependency.")
 
 (defn- sh-quote [s]
   (str "'" (.replaceAll (str s) "'" "'\\''") "'"))

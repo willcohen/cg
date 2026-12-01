@@ -35,13 +35,13 @@
    {:type "cg/flow" :channel "canvas" :from "host" :to "view" :fields ["flow"]}
    {:type "cg/run-model" :channel "canvas" :from "host" :to "view" :fields ["model"]}
    {:type "cg/run-started" :channel "canvas" :from "host" :to "view"
-    :fields ["file?" "pid?" "execution-id?"]}
+    :fields ["file?" "runtime?" "execution-id?"]}
    {:type "cg/run-output" :channel "canvas" :from "host" :to "view"
     :fields ["stream" "text"]}
    {:type "cg/trace-event" :channel "canvas" :from "host" :to "view"
     :fields ["event"]}
    {:type "cg/run-ended" :channel "canvas" :from "host" :to "view"
-    :fields ["outcome" "count?" "exitCode?"]}
+    :fields ["outcome" "count?" "layer?" "runtime?"]}
    {:type "cg/run-error" :channel "canvas" :from "host" :to "view"
     :fields ["message"]}
    {:type "cg/cursor" :channel "canvas" :from "host" :to "view" :fields ["line"]}

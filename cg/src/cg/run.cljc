@@ -724,14 +724,9 @@
                                                       (fn [geom]
                                                         (apply-params op-fn geom params schema))
                                                       {:preserve-index true})]
-                (dataset/wrap-dataset transformed)))))
+                (dataset/wrap-dataset transformed))))))))))
 
-         (throw (ex-info (str "Unknown execution type: " exec-type)
-                         {:node op-node
-                          :execution-type exec-type
-                          :operation-type op-type})))))))
-
-(defn- expand-groups
+(defn expand-model
   "Replace each :type :group node of `model` with its :expansion, rewiring
   group edges to the :entry and :exit nodes."
   [model]
@@ -746,9 +741,7 @@
                              (map (fn [g]
                                     [(:id g)
                                      {:entry (get-in g [:expansion :entry])
-                                      :exit (get-in g [:expansion :exit])
-                                      :nodes (get-in g [:expansion :nodes])
-                                      :edges (get-in g [:expansion :edges])}])
+                                      :exit (get-in g [:expansion :exit])}])
                                   group-nodes))
 
             internal-nodes (mapcat (fn [g]
@@ -800,30 +793,29 @@
   "A step fn that collects results in `result-atom` and calls `completion-fn`
   when each of its `n-inputs` connections sent eos/eos. Only completion-fn
   marks completion."
-  ([result-atom] (sink-step result-atom nil nil))
-  ([result-atom n-inputs completion-fn]
-   (letfn [(step-fn
-             ([] {:params {}
-                  :ins {:in "Data"}
-                  :outs {}})
-             ([_args] {:results [] :eos-count 0})
-             ([state lifecycle]
-              ;; Use the literal, not ::flow/stop. squint builds an auto-resolved
-              ;; keyword from the module specifier: ::flow/stop compiles to
-              ;; "cljc-flow/flow/stop" on CLJS, which does not match the keyword
-              ;; that the flow sends.
-              (when (= lifecycle :clojure.core.async.flow/stop)
-                (reset! result-atom (:results state)))
-              state)
-             ([state _in-name msg]
-              (if (eos/eos? msg)
-                (let [n (inc (:eos-count state))]
-                  (when (and (= n n-inputs) completion-fn)
-                    (reset! result-atom (:results state))
-                    (completion-fn))
-                  [(assoc state :eos-count n) {}])
-                [(update state :results conj msg) {}])))]
-     step-fn)))
+  [result-atom n-inputs completion-fn]
+  (letfn [(step-fn
+            ([] {:params {}
+                 :ins {:in "Data"}
+                 :outs {}})
+            ([_args] {:results [] :eos-count 0})
+            ([state lifecycle]
+             ;; Use the literal, not ::flow/stop. squint builds an auto-resolved
+             ;; keyword from the module specifier: ::flow/stop compiles to
+             ;; "cljc-flow/flow/stop" on CLJS, which does not match the keyword
+             ;; that the flow sends.
+             (when (= lifecycle :clojure.core.async.flow/stop)
+               (reset! result-atom (:results state)))
+             state)
+            ([state _in-name msg]
+             (if (eos/eos? msg)
+               (let [n (inc (:eos-count state))]
+                 (when (= n n-inputs)
+                   (reset! result-atom (:results state))
+                   (completion-fn))
+                 [(assoc state :eos-count n) {}])
+               [(update state :results conj msg) {}])))]
+    step-fn))
 
 (defn- table-source-step
   "A source step for table-> mode: it emits `ds` in batches, each in a
@@ -1006,7 +998,7 @@
   name a row, default [:id])."
   ([model bindings] (model->flow model bindings {}))
   ([model bindings opts]
-   (let [model (expand-groups model)
+   (let [model (expand-model model)
          ;; A sink such as map-layer makes one result from the whole table.
          sink? (some (fn [n]
                        (when-let [qn (some-> (:fn n) component-qualified-name)]
@@ -1221,12 +1213,6 @@
       :sources sources
       :is-table-mode? is-table-mode?})))
 
-(defn expand-model
-  "`model` with each group node expanded (see expand-groups). Use it to
-   examine a model before flow construction."
-  [model]
-  (expand-groups model))
-
 (defn create-flow
   "Create a flow from `model` and `bindings`. The flow is not started."
   [model bindings]
@@ -1315,7 +1301,9 @@
      (atom {})))
 
 #?(:clj
-   (defn- ensure-cg-context!
+   (defn get-cg-context
+     "The SCI context of eval-cg when *cg-context* is unbound, made on first
+      use."
      []
      (when-not @cg-context-atom
        (require 'cg.dsl)
@@ -1554,28 +1542,16 @@
 #?(:cljs
    (defn- eval-cg-cljs
      "Evaluate CG code on the JS runtime at global scope, where each def and alias
-      stays a global for the next eval. `bindings` become globals under their
-      munged names."
-     ([code-str] (eval-cg-cljs code-str {}))
-     ([code-str bindings]
-      ;; The aliases first: the threading macros resolve them (geo ->
-      ;; cg.geo) while the code compiles.
-      (let [aliases (alias-values! code-str)
-            _ (register-ops-of! code-str "user"
-                                (fn [munged] (unchecked-get js/globalThis munged)))
-            compiled-js (compile-cg-js code-str)]
-        (set-globals! (merge (eval-globals)
-                             aliases
-                             (into {} (map (fn [[sym val]]
-                                             [(str/replace (str sym) "-" "_") val]))
-                                   bindings)))
-        ((js* "(0, eval)") compiled-js)))))
-
-#?(:clj
-   (defn get-cg-context
-     "The SCI context that eval-cg uses, made on first use."
-     []
-     (ensure-cg-context!)))
+      stays a global for the next eval."
+     [code-str]
+     ;; The aliases first: the threading macros resolve them (geo ->
+     ;; cg.geo) while the code compiles.
+     (let [aliases (alias-values! code-str)
+           _ (register-ops-of! code-str "user"
+                               (fn [munged] (unchecked-get js/globalThis munged)))
+           compiled-js (compile-cg-js code-str)]
+       (set-globals! (merge (eval-globals) aliases))
+       ((js* "(0, eval)") compiled-js))))
 
 (def ^:dynamic *session-file*
   "Basename of the .cg file that a map session loads, or nil. Read it through
