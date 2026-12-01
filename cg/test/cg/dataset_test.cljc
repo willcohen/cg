@@ -424,6 +424,13 @@
         "the value of the feature is the name that the pair gives it")
     (is (nil? (get-in (dataset/map-layer ds) [:spec :colors])))))
 
+#?(:clj
+   (deftest map-layer-keeps-its-dataset-in-the-metadata
+     (let [ds (dataset/->dataset [{:geometry (f/point 0 0) :grade "good"}])]
+       (is (identical? ds (:dataset (meta (dataset/map-layer ds {:name "g"})))))
+       (is (identical? ds (:dataset (meta (dataset/map-layer ds {:label-by :grade}))))
+           "the input, not the labeled copy"))))
+
 (deftest map-layer-passes-the-popup-with-names-for-keywords
   (let [ds  (dataset/->dataset [{:geometry (f/point 0 0) :grade :good}])
         out (dataset/map-layer ds {:popup {:title [:name :num]

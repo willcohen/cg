@@ -8,13 +8,14 @@
   (:require ["vscode" :as vscode]
             [cg-vscode.dev-shell :as dev-shell]
             [cg-vscode.extension.lifecycle :as lc]
-            [cg-vscode.runtime.jvm-client :as jvm]
+            [cg-vscode.runtime.jvm-client :as jvm-client]
+            ["../../../cg-app/shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             ["../../../cg-app/shared/squint/src/cg_gui/run/lane.mjs" :as lane]))
 
-(def default-port jvm/default-port)
+(def default-port jvm-client/default-port)
 
-(defn- config-runtime []
-  (.. vscode/workspace (getConfiguration "cg") (get "runtime" "auto")))
+(defn config-runtime []
+  (.. vscode/workspace (getConfiguration "cg") (get "runtime" "jvm")))
 
 (defn- set-config-runtime!
   "Writes the runtime setting, which each run reads: to the workspace when a
@@ -44,26 +45,11 @@
           (when (and (not (js/isNaN n)) (pos? n)) n)))
       (catch :default _ nil))))
 
-(defn resolve-jvm-port
-  "The JVM backend port: the port in the port file, else default-port. Stores
-   it under :runtime/jvm-port and returns it."
-  [!state]
-  (let [port (or (read-backend-port !state) default-port)]
-    (swap! !state assoc :runtime/jvm-port port)
-    port))
+(defn- resolve-jvm-port [!state]
+  (or (read-backend-port !state) default-port))
 
 (defn- check-jvm-reachable [port]
-  (js/Promise.
-   (fn [resolve _reject]
-     (let [http (js/require "http")]
-       (-> (.request http
-            #js {:hostname "localhost" :port port :method "GET" :path "/api/health" :timeout 2000}
-            (fn [res]
-              (.resume res)
-              (resolve (= 200 (.-statusCode res)))))
-           (.on "error" (fn [_err] (resolve false)))
-           (.on "timeout" (fn [] (resolve false)))
-           (.end))))))
+  (jvm/health? (jvm-client/send-to port 2000)))
 
 ;; Outside the dev shell the backend spawns through a login shell, because a
 ;; host started from the Finder or Dock has no nix, direnv or clj on PATH.
@@ -130,36 +116,36 @@
           (await (wait-for-reachable !state deadline))))))
 
 (defn ^:async ensure-backend!
-  "Spawns the JVM backend when it is down and waits for it. Returns {:reachable
-   :port :spawned}, with no error on a failure: `auto` then uses the JS backend."
-  [!state ^js channel]
-  (let [port0 (resolve-jvm-port !state)]
+  "Gives {:reachable :port}, with no error on a failure. `on-stage`, when not
+   nil, gets \"start\" and \"done\" around the wait."
+  [!state on-stage]
+  (let [port0 (resolve-jvm-port !state)
+        ^js channel (:runtime/output-channel @!state)]
     (if (await (check-jvm-reachable port0))
-      {:reachable true :port port0 :spawned false}
+      {:reachable true :port port0}
       (do
+        (when on-stage (on-stage "start"))
         (when-not @!backend-proc
-          (when channel (.appendLine channel "CG: JVM backend not reachable — starting it (first boot ~1-3 min)..."))
+          (.appendLine channel "CG: JVM backend not reachable — starting it (first boot ~1-3 min)...")
           (spawn-backend! !state channel))
         (let [ok (await (wait-for-reachable !state (+ (js/Date.now) backend-spawn-timeout-ms)))
               port (resolve-jvm-port !state)]
-          (when channel
-            (.appendLine channel (cond
-                                   ok (str "CG: JVM backend ready on " port)
-                                   win32? "CG: JVM backend did not become ready (is `clj` on PATH?)"
-                                   :else "CG: JVM backend did not become ready (is `direnv`/`clj` on PATH?)")))
-          {:reachable ok :port port :spawned true})))))
+          (when on-stage (on-stage "done"))
+          (.appendLine channel (cond
+                                 ok (str "CG: JVM backend ready on " port)
+                                 win32? "CG: JVM backend did not become ready (is `clj` on PATH?)"
+                                 :else "CG: JVM backend did not become ready (is `direnv`/`clj` on PATH?)"))
+          {:reachable ok :port port})))))
 
-(defn wants-jvm?
-  "True when the runtime choice allows the JVM backend (jvm or auto, not js)."
-  []
-  (not= "js" (config-runtime)))
+(defn jvm-choice? []
+  (= "jvm" (config-runtime)))
 
 (defn eval-jvm
   "Evaluates `text` (.cg source) on the JVM REST backend. Returns a Promise of
    {:result <body>} or {:error <msg>}."
   [!state text filename]
   (let [port (resolve-jvm-port !state)]
-    (jvm/eval-cg port text filename)))
+    (jvm-client/eval-cg port text filename)))
 
 (defn resolve-map-target
   "Probes the backend, also for an explicit choice, and applies the choice.
@@ -190,7 +176,7 @@
 
 (defn- create-status-bar-item [!state]
   (let [^js bar (vscode/window.createStatusBarItem vscode/StatusBarAlignment.Right 100)]
-    (set! (.-text bar) "CG: auto")
+    (set! (.-text bar) "CG: jvm")
     (set! (.-tooltip bar) "Click to set CG runtime")
     (set! (.-command bar) "cg.setRuntime")
     (.show bar)
@@ -224,68 +210,15 @@
     (catch :default e
       (vscode/window.showErrorMessage (str "CG: the runtime setting was not saved: " (.-message e))))))
 
-(defn- active-cg-document
-  "Return [doc text filename] for the current .cg editor, or nil if none."
-  []
-  (let [^js active-editor (.. vscode -window -activeTextEditor)]
-    (when (and active-editor
-               (-> active-editor .-document .-uri .-path (.endsWith ".cg")))
-      (let [^js doc (.-document active-editor)
-            text (.getText doc)
-            path-str (.-path (.-uri doc))
-            filename (last (.split path-str "/"))]
-        [doc text filename]))))
-
-(defn- post-jvm-vars-to-panel!
-  "Posts the JVM eval var list as cg/jvm-vars to the flow-editor panel of the
-   active document, if one is open."
-  [!state ^js doc filename vars]
-  (let [uri-str (str (.-uri doc))]
-    (when-let [^js panel (get-in @!state [:editor/panels uri-str])]
-      (.. panel -webview
-          (postMessage #js {:type "cg/jvm-vars"
-                            :file filename
-                            :vars vars})))))
-
-(defn run-eval-jvm!
-  "Runs the active .cg document on the JVM REST backend and prints the results
-   to the CG output channel."
+(defn ^:async probe-runtime!
+  "Gives {:choice :resolved :reachable :port}."
   [!state]
-  (let [^js channel (:runtime/output-channel @!state)]
-    (if-let [[doc text filename] (active-cg-document)]
-      (let [port (or (:runtime/jvm-port @!state) default-port)]
-        (.appendLine channel (str "CG: Eval (JVM) " filename " against localhost:" port))
-        (-> (eval-jvm !state text filename)
-            (.then (fn [{:keys [result error]}]
-                     (if error
-                       (.appendLine channel (str "CG: Eval (JVM) error: " error))
-                       (let [vars (:vars result)]
-                         (.appendLine channel
-                                      (str "CG: Eval (JVM) ok — " (count vars) " var(s)"))
-                         (doseq [v vars]
-                           (.appendLine channel
-                                        (str "  " (:qualified v)
-                                             " :: " (:type v)
-                                             (when-let [rc (:row-count v)]
-                                               (str " (" rc " rows)")))))
-                         (post-jvm-vars-to-panel! !state doc filename vars)))))))
-      (.appendLine channel "CG: Eval (JVM) — no active .cg document"))))
+  (let [r (await (resolve-map-target !state))]
+    (update-status-bar! !state)
+    (assoc r :choice (:runtime/choice @!state))))
 
 (defn register-runtime-commands! [!state]
   (lc/register-command! !state "cg.setRuntime"
                         (fn [state]
                           (.then (pick-runtime)
-                                 (fn [choice] (when choice (apply-runtime-choice! state choice))))))
-
-  (lc/register-command! !state "cg.refreshRuntime"
-                        (fn [state]
-                          (let [^js channel (:runtime/output-channel @state)]
-                            (.appendLine channel "CG: Refreshing runtime...")
-                            (-> (select-runtime state)
-                                (.then (fn [resolved]
-                                         (update-status-bar! state)
-                                         (.appendLine channel (str "CG: runtime resolved to " resolved))))))))
-
-  (lc/register-command! !state "cg.evalJvm"
-                        (fn [state]
-                          (run-eval-jvm! state))))
+                                 (fn [choice] (when choice (apply-runtime-choice! state choice)))))))

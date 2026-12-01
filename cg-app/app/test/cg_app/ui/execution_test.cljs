@@ -12,6 +12,7 @@
             ["../../../../shared/squint/src/cg_gui/run/js.mjs" :as rc]
             ["../../../src/cg_app/ui/runtime.mjs" :as rt]
             ["../../../src/cg_app/ui/state.mjs" :as state]
+            ["../../../src/cg_app/ui/session.mjs" :as session]
             ["../../../src/cg_app/ui/loader.mjs" :as loader]))
 
 (def flow-fixture
@@ -72,8 +73,9 @@
 (defn- sleep [ms] (js/Promise. (fn [res _] (js/setTimeout res ms))))
 
 (defn ^:async wait-for-es
-  "Poll until the mock EventSource captures itself, after two awaits in
-   execute-jvm!. One arity only: a multi-arity ^:async fn is unsafe in squint."
+  "Poll until the mock EventSource captures itself, because execute-jvm! opens
+   it after its session call. One arity only: a multi-arity ^:async fn is
+   unsafe in squint."
   [i]
   (if-let [es (aget js/globalThis "__es")]
     es
@@ -84,12 +86,29 @@
 
 (defn- frame [m] #js {:data (js/JSON.stringify m)})
 
-(defn- backend-fetch [!req id]
-  (fn [url opts]
-    (reset! !req {:url (str url) :body (js/JSON.parse (aget opts "body"))})
-    (js/Promise.resolve #js {:ok true :status 200
-                             :json (fn [] (js/Promise.resolve #js {:execution-id id}))})))
+;; execute-jvm! runs in the session of the app. A set id makes no
+;; session/create fetch.
+(reset! session/!session-id "test-session")
 
+(defn- backend-fetch [!req id result]
+  (fn [url opts]
+    (let [u (str url)
+          json (if (.endsWith u "/result")
+                 #js {:status "complete" :result result}
+                 (do (reset! !req {:url u :headers (aget opts "headers")
+                                   :body (js/JSON.parse (aget opts "body"))})
+                     #js {:execution-id id}))]
+      (js/Promise.resolve #js {:ok true :status 200
+                               :json (fn [] (js/Promise.resolve json))}))))
+
+(def ^:private one-point-fc
+  (js/JSON.stringify
+   #js {:type "FeatureCollection"
+        :features #js [#js {:type "Feature" :properties #js {}
+                            :geometry #js {:type "Point" :coordinates #js [0 0]}}]}))
+
+(defn- sink [nm kind]
+  #js {:layer true :var nm :geojson one-point-fc :spec #js {:kind kind}})
 (defn- post-types [posts] (mapv (fn [m] (aget m "type")) posts))
 
 (deftest ^:async execute-js-forwards-trace-events-with-named-pids
@@ -110,13 +129,14 @@
   (let [!posts (stub-window!)
         !req (atom nil)]
     (install-mock-es!)
-    (set! (.-fetch js/globalThis) (backend-fetch !req "abc-123"))
+    (set! (.-fetch js/globalThis) (backend-fetch !req "abc-123" #js {:count 2}))
     (rt/set-backend-url! "http://localhost:3000")
-    (let [p (ex/execute-jvm! "RAW TEXT" flow-fixture)
+    (let [p (ex/execute-jvm! "RAW TEXT" flow-fixture nil "f.cg")
           es (await (wait-for-es 0))]
       (is (= "http://localhost:3000/api/execution/start" (:url @!req)))
+      (is (= "test-session" (aget (:headers @!req) "X-Session-Id")))
+      (is (= "f.cg" (aget (:body @!req) "filename")))
       (is (= "RAW TEXT" (aget (:body @!req) "code")))
-      (is (= "buffered" (aget (aget (:body @!req) "opts") "name")))
       (is (= "buffered" (aget (aget (:body @!req) "opts") "model"))
           "the backend runs the model the GUI names")
       (is (= "http://localhost:3000/api/execution/abc-123/trace" (aget es "url")))
@@ -138,7 +158,7 @@
 (deftest ^:async execute-jvm-error-sentinel-rejects-and-posts-run-error
   (let [!posts (stub-window!)]
     (install-mock-es!)
-    (set! (.-fetch js/globalThis) (backend-fetch (atom nil) "e1"))
+    (set! (.-fetch js/globalThis) (backend-fetch (atom nil) "e1" nil))
     (let [p (ex/execute-jvm! "X" flow-fixture)
           es (await (wait-for-es 0))]
       ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "error" :message "boom"}))
@@ -166,7 +186,7 @@
 (deftest ^:async execute-jvm-stream-break-rejects-loudly
   (let [!posts (stub-window!)]
     (install-mock-es!)
-    (set! (.-fetch js/globalThis) (backend-fetch (atom nil) "e2"))
+    (set! (.-fetch js/globalThis) (backend-fetch (atom nil) "e2" nil))
     (let [p (ex/execute-jvm! "X" flow-fixture)
           es (await (wait-for-es 0))]
       ((aget es "onmessage") (frame #js {:kind "proc-start" :pid "buffered__buffer-1" :seq 2}))
@@ -175,6 +195,49 @@
            (catch :default e (is (.includes (.-message e) "interrupted"))))
       (is (= true (aget es "closed")))
       (is (= ["cg/run-started" "cg/trace-event" "cg/run-error"] (post-types @!posts))))))
+
+(deftest ^:async execute-jvm-draws-the-layers-of-the-result
+  (stub-window!)
+  (install-mock-es!)
+  (swap! state/app-state assoc :map-layers #js [])
+  (set! (.-fetch js/globalThis)
+        (backend-fetch (atom nil) "l-1"
+                       #js {:count 1 :name "dots"
+                            :results #js [(sink "dots" "point")]
+                            :layers #js [#js {:model "rings" :result (sink "rings" "fill")}
+                                         #js {:model "broken" :error "no data"}]}))
+  (let [p (ex/execute-jvm! "X" flow-fixture)
+        es (await (wait-for-es 0))]
+    ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 1}))
+    (await p)
+    (let [layers (:map-layers @state/app-state)]
+      (is (= ["rings" "dots"] (mapv (fn [l] (aget l "var")) layers))
+          "the other map-layer models, then the model of the run")
+      (is (= "fill" (aget (aget (first layers) "spec") "kind"))))))
+
+(deftest ^:async execute-jvm-renews-an-expired-session
+  (stub-window!)
+  (install-mock-es!)
+  (let [!starts (atom [])]
+    (set! (.-fetch js/globalThis)
+          (fn [url opts]
+            (let [u (str url)
+                  start? (.endsWith u "/start")
+                  _ (when start? (swap! !starts conj (aget (aget opts "headers") "X-Session-Id")))
+                  status (if (and start? (= 1 (count @!starts))) 404 200)
+                  json (cond
+                         (.endsWith u "/session/create") #js {:session-id "fresh"}
+                         (.endsWith u "/result") #js {:status "complete" :result #js {:count 0}}
+                         :else #js {:execution-id "r-1"})]
+              (js/Promise.resolve #js {:ok (= 200 status) :status status
+                                       :json (fn [] (js/Promise.resolve json))}))))
+    (reset! session/!session-id "expired")
+    (let [p (ex/execute-jvm! "X" flow-fixture)
+          es (await (wait-for-es 0))]
+      ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 0}))
+      (await p)
+      (is (= ["expired" "fresh"] @!starts)))
+    (reset! session/!session-id "test-session")))
 
 (defn- load-fixture! [choice]
   (swap! state/app-state assoc
@@ -221,13 +284,12 @@
   (stub-window!)
   (install-mock-es!)
   (let [!req (atom nil)]
-    (set! (.-fetch js/globalThis) (backend-fetch !req "m-1"))
+    (set! (.-fetch js/globalThis) (backend-fetch !req "m-1" #js {:count 1}))
     (let [p (ex/execute-jvm! "RAW" flow-fixture "other")
           es (await (wait-for-es 0))]
       ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 1}))
       (await p)
-      (is (= "other" (aget (aget (:body @!req) "opts") "model")))
-      (is (= "other" (aget (aget (:body @!req) "opts") "name"))))))
+      (is (= "other" (aget (aget (:body @!req) "opts") "model"))))))
 
 (deftest ^:async execute!-routes-a-scalar-result-to-the-badge
   (let [!posts (stub-window!)]

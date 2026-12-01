@@ -18,14 +18,14 @@
 (def !calls (atom 0))
 
 (defn- mock-fetch!
-  "Install a fetch stub. It reads ok?-atom on each call, which lets a test flip it."
+  "The stub reads ok?-atom on each call, which lets a test flip it."
   [ok?-atom]
   (set! (.-fetch js/globalThis)
         (fn [url _opts]
           (swap! !calls inc)
           (swap! !urls conj (str url))
           (if @ok?-atom
-            (js/Promise.resolve #js {:ok true})
+            (js/Promise.resolve #js {:ok true :status 200})
             (js/Promise.reject (js/Error. "ECONNREFUSED"))))))
 
 (deftest ^:async probe-feeds-re-resolution-and-observes-down-transition
@@ -98,17 +98,18 @@
                                     (.endsWith (str url) (subs r (inc sp)))))))]
             (if hit
               (js/Promise.resolve
-               #js {:ok true
+               #js {:ok true :status 200
                     :json (fn [] (js/Promise.resolve (aget routes hit)))})
               (js/Promise.resolve #js {:ok false :status 500}))))))
 
-(deftest ^:async ensure-session-creates-once
-  (reset! session/!session-id nil)
+(deftest ^:async only-a-request-with-a-body-says-json
   (reset! !reqs [])
-  (mock-json-fetch! #js {"POST /api/session/create" #js {:session-id "s-1"}})
-  (is (= "s-1" (await (session/ensure-session!))))
-  (is (= "s-1" (await (session/ensure-session!))))
-  (is (= 1 (count @!reqs))))
+  (mock-json-fetch! #js {})
+  (await (session/send "GET" "/api/session/vars" #js {"X-Session-Id" "s-1"} nil))
+  (await (session/send "POST" "/api/session/load" nil #js {:code "x"}))
+  (let [[[_ get-opts] [_ post-opts]] @!reqs]
+    (is (nil? (aget (aget get-opts "headers") "Content-Type")))
+    (is (= "application/json" (aget (aget post-opts "headers") "Content-Type")))))
 
 (deftest ^:async load-session-code-lands-vars-with-header
   (reset! session/!session-id "s-1")

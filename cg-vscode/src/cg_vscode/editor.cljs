@@ -326,11 +326,7 @@
                                       (extract-and-fan-out! !state panel document))
                                     nil))
                                 "cg/run"
-                                (let [model (get-in @!state [:editor/run-models (str (.-uri document))])]
-                                  (if (= "js" (or (:runtime/resolved @!state)
-                                                  (:runtime/choice @!state)))
-                                    (exec-webview/run-document! !state document)
-                                    (run-jvm-and-tail! !state panel document model)))
+                                (exec-webview/run-document! !state document)
 
                                 "cg/select-model"
                                 (let [model (.-model msg)]

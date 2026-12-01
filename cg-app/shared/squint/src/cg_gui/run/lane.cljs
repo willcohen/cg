@@ -21,6 +21,22 @@
     (= resolved "js") "CG: auto->js"
     :else "CG: auto"))
 
+(def ^:private js-texts
+  {"ready" "The JS runtime is ready in the CG Map tab."
+   "starting" "The JS runtime is starting in the CG Map tab."
+   "closed" "The JS runtime starts with the CG Map tab, and a JS run opens it."})
+
+(defn runtime-report
+  "The status text of the runtime choice and of both runtimes. `js-state` is
+   ready, starting or closed."
+  [choice resolved js-state reachable? port]
+  (str "CG: runtime " choice
+       (when (= "auto" choice) (str ", which resolves to " resolved))
+       ". " (get js-texts js-state)
+       " The JVM backend is " (if reachable? (str "up on port " port) "not running")
+       (when (and (not reachable?) (= "jvm" choice)) ". A JVM run starts it")
+       "."))
+
 (defn execute-route
   "The route at submission time. auto resolves to js when the backend is
    unreachable; an explicit jvm choice is refused, with no fallback."

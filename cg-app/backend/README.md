@@ -33,7 +33,7 @@ Start the backend before you load the page of the web app. The dev server reads 
 - `POST /api/session/create` makes a session. `POST /api/session/load` runs `.cg` code in it. `GET /api/session/vars` lists its vars.
 - `POST /api/data/:var` gives one dataset as GeoJSON, with an optional bbox filter.
 
-A run gives a summary and no geometries. A client gets the geometries of one dataset through `/api/data/:var`.
+A run gives a summary, and its result as a map layer when the result is a map layer or a dataset. A map-layer model also gives the layers of the other map-layer models of the file. A client gets the rows of one dataset through `/api/data/:var`.
 
 The clients do not call the other routes.
 

@@ -9,6 +9,8 @@
    browser). A jvm choice with no backend is refused, with no js fallback."
   (:require [cg-app.ui.state :as state]
             [cg-app.ui.runtime :as rt]
+            [cg-app.ui.session :as session]
+            ["../../../../shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             [cg-app.ui.loader :as loader]
             ["../../../../shared/squint/src/cg_gui/run/js.mjs" :as run-js]
             ["../../../../shared/squint/src/cg_gui/run/lane.mjs" :as lane]))
@@ -35,8 +37,7 @@
       (try (rt-fn r nil) (catch :default _ nil)))))
 
 (defn- add-map-layer!
-  "Adds the layers of a JS backend run to the map-layer table, keyed by layer
-   name. run-js/run-result->layers converts each dataset to GeoJSON."
+  "A JVM run gives GeoJSON already, and `mod` is nil."
   [mod r]
   (doseq [l (run-js/run-result->layers mod r)]
     (state/add-map-layer! (aget l "var") (aget l "color") (aget l "crs")
@@ -105,26 +106,23 @@
            (catch :default _ nil)))))
 
 (defn ^:async execute-jvm!
-  "Runs the flow on the JVM and streams the trace to the canvas. Returns
-   #js {:count n}, or throws on a 409 or a backend or stream error."
-  [text flow model-name]
+  "Runs the flow on the JVM in the session of the app, which keeps its
+   datasets. Streams the trace to the canvas and adds the layers of the result
+   to the map. Returns the result, or throws on a 409, a backend error or a
+   stream error."
+  [text flow model-name file-name]
   (let [mname (or model-name (run-js/model-binding-name flow))
-        req #js {:code text}
-        _ (when mname (aset req "opts" #js {:name mname :model mname}))
-        resp (await (js/fetch (str (rt/backend-url) "/api/execution/start")
-                              #js {:method "POST"
-                                   :headers #js {"Content-Type" "application/json"}
-                                   :body (js/JSON.stringify req)}))
-        body (try (await (.json resp)) (catch :default _ #js {}))]
-    (when-not (.-ok resp)
-      (throw (js/Error.
-              (if (= 409 (.-status resp))
-                (str (or (aget body "error") "another execution is already streaming")
-                     " (live execution: " (aget body "live-execution-id") ")")
-                (or (aget body "error") (str "HTTP " (.-status resp)))))))
-    (let [id (aget body "execution-id")]
+        req #js {:code text :filename file-name
+                 :opts (when mname #js {:model mname})}
+        started (await (session/in-session (fn [sid] (jvm/start-execution session/send sid req))))]
+    (when-let [e (:error started)]
+      (throw (js/Error. e)))
+    (let [id (:id started)]
       (bus-post! #js {:type "cg/run-started" :execution-id id})
-      (await (stream-trace! id)))))
+      (await (stream-trace! id))
+      (let [r (await (jvm/execution-result session/send id))]
+        (add-map-layer! nil r)
+        r))))
 
 (defn ^:async execute!
   "Runs the loaded flow on the backend that lane/execute-route picks. A jvm
@@ -150,7 +148,7 @@
             (state/clear-run-results!)
             (try
               (let [r (if (= "jvm" lane)
-                        (await (execute-jvm! text flow (:run-model st)))
+                        (await (execute-jvm! text flow (:run-model st) (:name (:loaded-file st))))
                         (let [mod (await (loader/load-cg-module!))
                               r (await (run-js/run-js! mod text flow
                                                        {:post bus-post!
@@ -170,7 +168,7 @@
                                           :count (aget r "count")})
                           r))]
                 (set-exec! {:status "ok" :runtime lane :count (aget r "count")
-                            :message (or (aget r "message") (str (aget r "count") " result(s)"))}))
+                            :message (str (aget r "count") " result(s)")}))
               (catch :default e
                 (set-exec! {:status "error" :runtime lane
                             :message (or (.-message e) (str e))})))))))))

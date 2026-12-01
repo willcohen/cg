@@ -137,8 +137,7 @@
       (post-flow!)
       ;; A session sync failure must not stop the load.
       (when (true? (:backend-available @state/app-state))
-        (-> (session/sync-file! text filename)
-            (.catch (fn [e] (js/console.warn "session sync failed:" e))))))
+        (session/load-session-code! text filename)))
     (catch :default e
       (state/set-load-error! (or (.-message e) (str e))))))
 
@@ -160,8 +159,8 @@
 (defonce ^:private !edit-n (atom 0))
 
 (defn ^:async edit-text!
-  "Stores, parses and posts the new text of the loaded file. Text that does
-   not parse keeps the last flow, and the canvas stays as it was."
+  "Text that does not parse keeps the last flow, and the canvas stays as it
+   was."
   [text]
   (swap! !edit-n inc)
   (let [n @!edit-n
@@ -173,8 +172,7 @@
       (when flow
         (post-flow!)
         (when (true? (:backend-available @state/app-state))
-          (-> (session/sync-file! text (:name loaded-file))
-              (.catch (fn [e] (js/console.warn "session sync failed:" e)))))))))
+          (session/load-session-code! text (:name loaded-file)))))))
 
 (defonce ^:private !last-edit (atom nil))
 

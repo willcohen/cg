@@ -5,8 +5,9 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg-app.backend.api
-  "API handlers for the CG backend. A run returns a summary, not geometries,
-   and a client fetches one dataset through /api/data/:var."
+  "API handlers for the CG backend. A run gives a summary and the GeoJSON of
+   its map-layer and dataset results (see wire-result). A client gets the
+   rows of one dataset through /api/data/:var."
   (:require [cg.run :as run]
             [cg.geo :as geo]
             [cg.dsl :as dsl]
@@ -14,6 +15,7 @@
             [cg.metadata :as metadata]
             [cg.feature :as feature]
             [cg.trace :as trace]
+            [sci.core :as sci]
             [sci.lang]
             [charred.api :as charred]
             [clojure.core.async :as async]
@@ -37,9 +39,9 @@
       :else cwd)))
 
 (def ^:private builtin-ns-prefixes
-  "Prefixes of the namespaces whose vars are not user vars: the library
-   namespaces in the SCI context, and the Clojure, SCI and nREPL namespaces."
-  (into ["clojure." "sci." "nrepl."]
+  "Prefixes of the namespaces whose vars are not user vars. cg.session holds
+   the results of the last run."
+  (into ["clojure." "sci." "nrepl." "cg.session"]
         (map str (keys dsl/cg-namespaces))))
 
 (def ^:private session-ttl-ms
@@ -295,6 +297,69 @@
        :body {:error (.getMessage e)
               :type (-> e class .getName)}})))
 
+(defn- layer-sink
+  "The map-layer result in `r`: `r` itself, as a table-> run gives it, or the
+   one item of a vector, as sink-step collects it, else nil."
+  [r]
+  (let [sink? (fn [x] (and (map? x) (:layer x)))]
+    (cond
+      (sink? r) r
+      (and (vector? r) (= 1 (count r)) (sink? (first r))) (first r))))
+
+(defn- wire-result
+  "A run result as JSON data for the map. A map-layer result stays as it is.
+   A dataset becomes a plain map-layer in EPSG:4326. Any other result gives
+   nil, because it can hold a JTS geometry, and JSON cannot."
+  [model r]
+  (cond
+    (layer-sink r) r
+    (ds/dataset? r) (ds/map-layer (dataset-in-4326 r (dataset-crs-str r)) {:name model})
+    :else nil))
+
+(defn- kept-value
+  "The value that a session keeps of a run result: the dataset that went into
+   map-layer, else the result."
+  [r]
+  (or (some-> (layer-sink r) meta :dataset) r))
+
+(defn- keep-results!
+  "Interns cg.session/results in `ctx`: model name -> kept-value, for the
+   model of the run and each map-layer model that did not fail."
+  [ctx {:keys [model result layers]}]
+  (sci/intern ctx (sci/create-ns 'cg.session) 'results
+              (into {model (kept-value result)}
+                    (keep (fn [l] (when-not (contains? l :error)
+                                    [(:model l) (kept-value (:result l))])))
+                    layers)))
+
+(defn- run-in-session
+  "Gives {:count :name :results :layers}, the shape that the map hosts read."
+  [sess body]
+  (let [ctx (:sci-ctx sess)
+        file (some-> (:filename body) (str/split #"[/\\]") last)
+        opts (assoc (:opts body) :map-layers true :file file)
+        {:keys [model result layers] :as out}
+        (binding [run/*cg-context* ctx
+                  run/*session-file* file]
+          (run/run-file (:code (metadata/split-code-and-metadata (:code body))) opts))]
+    (keep-results! ctx out)
+    {:count (result-count result)
+     :name model
+     :results (wire-result model result)
+     :layers (mapv (fn [l] (if (contains? l :error)
+                             l
+                             {:model (:model l) :result (wire-result (:model l) (:result l))}))
+                   layers)}))
+
+(defn- execution-summary
+  "The result of an execution: a session run of `code`, or, with no session,
+   a run of the request with {:count :message} only."
+  [body sess]
+  (if (and sess (:code body))
+    (run-in-session sess body)
+    (let [n (result-count (run-request body))]
+      {:count n :message (str "Executed successfully, produced " n " result(s)")})))
+
 (defonce executions
   ;; id -> {:id :chan :status (:running, :complete or :failed) :result
   ;;        :ended-at}. Public, because tests seed a live entry for the 409 path.
@@ -326,19 +391,65 @@
     (async/put! chan (merge {:kind "execution-ended" :execution-id id} sentinel))
     (async/close! chan)))
 
+(defn- trace-writer
+  "A Writer that sends each line of its text as an \"output\" trace event.
+   `stream` is \"out\" or \"err\". The client of an execution reads only the
+   trace. It cannot see the output of the backend process."
+  ^java.io.Writer [stream]
+  (let [buf (StringBuilder.)
+        emit! (fn [^String text] (trace/emit! "output" {:stream stream :text text}))
+        emit-lines! (fn []
+                      (loop []
+                        (let [i (.indexOf buf "\n")]
+                          (when (>= i 0)
+                            (emit! (.substring buf 0 (inc i)))
+                            (.delete buf 0 (inc i))
+                            (recur)))))]
+    ;; Because future and pmap convey *out*, two threads can write at one time.
+    (proxy [java.io.Writer] []
+      (write
+        ([x]
+         (locking buf
+           (cond
+             (string? x)  (.append buf ^String x)
+             (integer? x) (.append buf (char (int x)))
+             :else        (.append buf ^chars x))
+           (emit-lines!)))
+        ([x off len]
+         ;; append of a CharSequence takes an end index, and append of a
+         ;; char[] takes a length.
+         (locking buf
+           (if (string? x)
+             (.append buf ^String x (int off) (+ (int off) (int len)))
+             (.append buf ^chars x (int off) (int len)))
+           (emit-lines!))))
+      (flush [] (locking buf (emit-lines!)))
+      (close []
+        (locking buf
+          (when (pos? (.length buf))
+            (emit! (str buf))
+            (.setLength buf 0)))))))
+
+(defn- with-run-output
+  "(f) with its printed text sent as output trace events. The text that an op
+   prints in a flow goes to the backend process, because flow procs run on
+   executor threads without these bindings."
+  [f]
+  (with-open [err (trace-writer "err")
+              out (trace-writer "out")]
+    (binding [*out* out *err* err]
+      (f))))
+
 (defn- run-execution!
   "Body of the execution future: run the request's model, then finish."
-  [id body]
+  [id body sess]
   (try
-    (let [_ (log/info "Async execution" id "starting")
-          results (run-request body)
-          n (result-count results)]
-      (log/info "Async execution" id "complete," n "results")
+    (log/info "Async execution" id "starting")
+    (let [summary (with-run-output #(execution-summary body sess))]
+      (log/info "Async execution" id "complete," (:count summary) "results")
       (finish-execution! id
-                         {:status :complete
-                          :result {:count n
-                                   :message (str "Executed successfully, produced " n " result(s)")}}
-                         {:outcome "success" :count n}))
+                         {:status :complete :result summary}
+                         {:outcome "success" :count (:count summary)}))
     (catch Throwable e
       (log/error e "Async execution failed" id)
       (finish-execution! id
@@ -349,11 +460,14 @@
 
 (defn execution-start
   "POST /api/execution/start: runs the request in a future and returns
-   {:execution-id id}. Only one execution streams at a time; a second gets 409."
+   {:execution-id id}. With X-Session-Id, the run is in that session (see
+   run-in-session), and an unknown session gets 404. Only one execution
+   streams at a time; a second gets 409."
   [request]
   (try
     (prune-executions!)
     (let [body (:body request)
+          sess (when (get-session-id request) (get-session! request))
           id (str (java.util.UUID/randomUUID))
           ;; The mult waits for each tap. A full fixed buffer with no reader
           ;; blocks the global trace stream for the whole process. A dropped
@@ -370,12 +484,12 @@
              :body {:error "Another execution is already streaming; trace events are global, so executions serialize"
                     :live-execution-id (:id (live-execution new))}})
         (do (trace/tap-trace ch)
-            (future (run-execution! id body))
+            (future (run-execution! id body sess))
             {:status 200
              :body {:execution-id id}})))
     (catch Exception e
       (log/error e "Failed to start async execution")
-      {:status 500
+      {:status (or (:status (ex-data e)) 500)
        :body {:error (.getMessage e)
               :type (-> e class .getName)}})))
 
@@ -418,7 +532,7 @@
 
 (defn execution-result
   "GET /api/execution/:id/result: the status, plus :result when finished
-   ({:count :message} on success, {:error :type} on failure)."
+   (the map of run-in-session on success, {:error :type} on failure)."
   [request]
   (let [id (get-in request [:path-params :id])
         e (get @executions id)]

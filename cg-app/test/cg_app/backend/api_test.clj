@@ -12,8 +12,11 @@
             [clojure.string]
             [cg-app.backend.api :as api]
             [cg.geo :as geo]
+            [cg.run :as run]
             [cg.trace :as trace]
+            [cg.dataset :as ds]
             [charred.api :as charred]
+            [cheshire.core :as cheshire]
             [ring.core.protocols :as protocols]))
 
 (set! *warn-on-reflection* true)
@@ -25,6 +28,27 @@
    :uri "/api/execute"
    :headers {"content-type" "application/json"}
    :body body})
+
+(defn- with-session [f]
+  (let [sid (get-in (api/session-create {}) [:body :session-id])]
+    (try (f sid)
+         (finally (api/session-delete {:headers {"x-session-id" sid}})))))
+
+(defn- poll-result
+  "The result of the execution `id` after it ends, or after 3 minutes. The
+   first run in a JVM also starts the parser. On a busy machine, that run can
+   take more than a minute."
+  [id]
+  (loop [i 0]
+    (let [r (api/execution-result {:path-params {:id id}})]
+      (if (and (= "running" (get-in r [:body :status])) (< i 1800))
+        (do (Thread/sleep 100) (recur (inc i)))
+        r))))
+
+(defn- session-execution [sid body]
+  (let [start (api/execution-start {:headers {"x-session-id" sid} :body body})]
+    (is (= 200 (:status start)) (str "body: " (:body start)))
+    (poll-result (get-in start [:body :execution-id]))))
 
 (deftest session-vars-list-only-user-vars-test
   (testing "a loaded file's vars, and none from the cg library namespaces"
@@ -90,15 +114,6 @@
     (is (= 2 (get-in response [:body :count])) "first-model reads pts, two points")
     (is (= 1 (#'api/result-count {:a 1 :b 2})) "a map is one result, as on JS")))
 
-(defn- poll-result
-  "Poll the result endpoint until the execution leaves :running (or ~20s)."
-  [id]
-  (loop [i 0]
-    (let [r (api/execution-result {:path-params {:id id}})]
-      (if (and (= "running" (get-in r [:body :status])) (< i 200))
-        (do (Thread/sleep 100) (recur (inc i)))
-        r))))
-
 (deftest execution-start-returns-id-and-records-result-test
   (testing "start returns an execution-id immediately; summary lands in the registry"
     (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
@@ -135,6 +150,66 @@
       (is (= "failed" (get-in result [:body :status])))
       (is (re-find #"model binding" (get-in result [:body :result :error]))))))
 
+(def ^:private layer-models-code
+  "(require '[cg.dataset :as ds])
+(require '[cg.feature :as f])
+(require '[cg.geo :as geo])
+(require '[cg.macros :refer [table->]])
+(def shapes (ds/->dataset {:geometry [(f/point 0 0) (f/point 1 1)] :name [\"a\" \"b\"]}))
+(def rings (table-> :shapes (geo/buffer 1) (map-layer {:name \"rings\" :kind :fill})))
+(def centers (table-> :shapes (geo/centroid)))
+(def broken (table-> :missing (map-layer {:name \"broken\"})))
+(def dots (table-> :shapes (map-layer {:name \"dots\" :kind :point})))")
+
+(deftest session-execution-gives-the-map-layers-and-keeps-the-datasets-test
+  (with-session
+    (fn [sid]
+      (let [r (session-execution sid {:code layer-models-code})
+            summary (get-in r [:body :result])
+            session-results (run/eval-cg* (:sci-ctx (get @api/sessions sid)) "cg.session/results")]
+        (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
+        (is (= "dots" (:name summary)))
+        (is (= 1 (:count summary)) "a map-layer result is one result")
+        (is (= "dots" (:var (:results summary))) "the model of the run is a layer")
+        (is (= ["rings" "broken"] (mapv :model (:layers summary)))
+            "the other map-layer models in source order, with no other model")
+        (is (= "fill" (get-in (:result (first (:layers summary))) [:spec :kind])))
+        (is (some? (:error (second (:layers summary)))) "a failed layer does not fail the run")
+        (is (string? (cheshire/generate-string summary)) "the server can write the result as JSON")
+        (is (= #{"dots" "rings"} (set (keys session-results))) "a failed layer keeps nothing")
+        (is (ds/dataset? (get session-results "dots")) "the dataset that went into map-layer")
+        (is (= 2 (ds/row-count (get session-results "rings"))))
+        (is (not-any? #(= "cg.session" (:ns %))
+                      (get-in (api/session-vars {:headers {"x-session-id" sid}}) [:body :vars]))
+            "the results are not a user var")))))
+
+(deftest session-execution-maps-a-dataset-result-test
+  (with-session
+    (fn [sid]
+      (let [summary (get-in (session-execution sid {:code layer-models-code
+                                                    :opts {:model "centers"}})
+                            [:body :result])
+            gj (charred/read-json (:geojson (:results summary)))]
+        (is (= "centers" (:var (:results summary))) "a plain layer named after the model")
+        (is (= 2 (count (get gj "features"))))
+        (is (empty? (:layers summary)) "only a map-layer model brings the other layers")))))
+
+(deftest session-execution-unknown-session-test
+  (let [r (api/execution-start {:headers {"x-session-id" "no-such-session"}
+                                :body {:code layer-models-code}})]
+    (is (= 404 (:status r)))))
+
+;; A run reads its file name with run/session-file. run/script-file gives the
+;; same name. `opened` is in the session only when the run evaluates there.
+(deftest a-session-run-names-the-file-of-a-windows-path
+  (with-session
+    (fn [sid]
+      (let [code (str two-models-code
+                      "\n(require '[cg.run :as run])\n(def opened [(run/session-file) (run/script-file)])")
+            r (session-execution sid {:code code :filename "C:\\w\\boston.cg"})]
+        (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
+        (is (= ["boston.cg" "boston.cg"] (run/eval-cg* (:sci-ctx (get @api/sessions sid)) "opened")))))))
+
 (deftest execution-trace-sse-stream-test
   (testing "SSE stream carries proc events and terminates with the execution-ended sentinel"
     (let [code (slurp "app/probes/fixtures/exec-buffer.cg")
@@ -154,6 +229,17 @@
         (is (re-find #"\"kind\":\"execution-ended\"" (last frames))
             "sentinel is the final frame")
         (is (re-find #"\"outcome\":\"success\"" (last frames)))))))
+
+(deftest session-execution-sends-its-output-test
+  (with-session
+    (fn [sid]
+      (let [code (str layer-models-code "\n(println \"hello from the run\")")
+            start (api/execution-start {:headers {"x-session-id" sid} :body {:code code}})
+            id (get-in start [:body :execution-id])
+            trace-response (api/execution-trace {:path-params {:id id}})
+            baos (java.io.ByteArrayOutputStream.)]
+        (protocols/write-body-to-stream (:body trace-response) trace-response baos)
+        (is (re-find #"\"kind\":\"output\"[^\n]*hello from the run" (.toString baos "UTF-8")))))))
 
 (deftest execution-trace-unknown-id-test
   (testing "404 for an unknown execution id"

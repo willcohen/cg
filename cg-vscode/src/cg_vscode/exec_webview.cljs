@@ -5,8 +5,8 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg-vscode.exec-webview
-  "The 'CG Map' webview tab. It runs a .cg on the shared JS backend of the web app
-   and shows its dataset output on a MapLibre map."
+  "The 'CG Map' webview tab. It runs a .cg on the JS backend in the page, or in
+   the JVM session of the tab, and draws its layers on a MapLibre map."
   (:require ["vscode" :as vscode]
             ["path" :as path]
             [cg-vscode.asset-server :as asset-server]
@@ -15,10 +15,12 @@
             [cg-vscode.extract :as extract]
             [cg-vscode.modules :as modules]
             ["../../../cg-app/shared/squint/src/cg_gui/run/lane.mjs" :as lane]
+            ["../../../cg-app/shared/squint/src/cg_gui/run/js.mjs" :as run-js]
             [cg-vscode.run-relay :as relay]
             [cg-vscode.run-status :as run-status]
             [cg-vscode.runtime :as runtime]
-            [cg-vscode.runtime.jvm-client :as jvm]
+            [cg-vscode.runtime.jvm-client :as jvm-client]
+            ["../../../cg-app/shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             [cg-vscode.doc :as doc]))
 
 (defonce ^:private !panel (atom nil))
@@ -53,53 +55,32 @@
     (reset! !last-run msg)
     (when @!ready (post-pending! panel))))
 
-(defn- post-needs-backend!
-  "The :unsupported route: the .cg needs the JVM backend (load-module or file I/O)
-   and the backend is not reachable."
-  [^js panel ^js channel ^js cg-uri]
-  (reset! !last-run nil)
-  (let [msg (str (.-fsPath cg-uri)
-                 " needs the JVM backend (it uses run/load-module or local-file "
-                 "I/O), but the CG backend is unreachable — start it with "
-                 "`bb backend:dev`.")]
-    (when channel (.appendLine channel (str "CG map: " msg)))
-    (vscode/window.showWarningMessage (str "CG map: " msg))
-    (post-status! panel "needs the JVM backend, which is unreachable (bb backend:dev)")))
-
 (defn- post-refused!
-  "The :refused route: the runtime choice is `jvm` and the backend is down.
-   There is no fallback to JS."
-  [^js panel ^js channel]
+  "There is no fallback to JS."
+  [^js panel]
   (reset! !last-run nil)
-  (let [msg "runtime is set to jvm but the CG backend is unreachable — start it with `bb backend:dev`."]
-    (when channel (.appendLine channel (str "CG map: " msg)))
-    (vscode/window.showErrorMessage (str "CG map: " msg))
-    (post-status! panel "jvm runtime selected — backend unreachable")))
+  (vscode/window.showErrorMessage "CG map: the JVM backend did not start. See the CG output.")
+  (post-status! panel "the JVM backend did not start"))
 
-(defn- ensure-map-session!
-  "The JVM session id of the tab, created when there is none. Promise<sid>."
-  [port]
-  (if-let [sid @!map-session]
-    (js/Promise.resolve sid)
-    (-> (jvm/create-session port)
-        (.then (fn [sid] (reset! !map-session sid) sid)))))
+(defn ^:async with-tab-session!
+  "(f send sid) with the JVM session of the tab on `port`. See jvm/with-session."
+  [port f]
+  (let [send (jvm-client/send-to port nil)]
+    (await (jvm/with-session send !map-session (fn [sid] (f send sid))))))
 
-(defn- render-jvm-result!
-  "Posts the result of run->layers: cg/layers on success, or shows :error. The
-   caller handles :expired."
-  [^js panel ^js channel result]
-  (if (:error result)
-    (do (when channel (.appendLine channel (str "CG map (JVM): run FAILED — " (:error result))))
-        (vscode/window.showErrorMessage (str "CG map (JVM) run failed: " (:error result))))
-    (let [layers (:layers result)
-          warnings (:warnings result)]
-      (when (and channel warnings (pos? (.-length warnings)))
-        (.forEach warnings (fn [w] (.appendLine channel (str "CG map (JVM): " w)))))
-      (if (and layers (pos? (.-length layers)))
-        (do (stash-and-post! panel #js {:type "cg/layers" :layers layers})
-            (when channel (.appendLine channel (str "CG map (JVM): " (.-length layers) " layer(s)"))))
-        (do (post-status! panel "run ok — no geometry dataset vars to map. This file defines functions only; open a file that defs dataset layers.")
-            (when channel (.appendLine channel "CG map (JVM): run ok — no geometry dataset vars. This file defines functions only; open a file that defs dataset layers.")))))))
+(defn- render-jvm-result! [^js panel ^js channel result]
+  (let [layers (:layers result)]
+    (doseq [w (:warnings result)]
+      (.appendLine channel (str "CG map (JVM): " w)))
+    (cond
+      (:error result)
+      (vscode/window.showErrorMessage (str "CG map (JVM) run failed: " (:error result)))
+
+      (and layers (pos? (.-length layers)))
+      (stash-and-post! panel #js {:type "cg/layers" :layers layers})
+
+      :else
+      (post-status! panel "run ok, no geometry dataset vars to map. Open a file that defs dataset layers."))))
 
 (defn- remember-fetched-vars!
   "A viewport refetch fetches these vars again."
@@ -108,30 +89,19 @@
     (when (and layers (pos? (.-length layers)))
       (reset! !last-vars (.map layers (fn [^js l] (aget l "var")))))))
 
-(defn ^:async run-jvm-feed!
-  "Runs the active .cg on the JVM backend: creates or reuses the tab session, calls
-   run->layers, retries one time when the session expired (404), then renders."
-  [^js panel ^js channel port text filename]
+(defn ^:async run-jvm-feed! [^js panel ^js channel port ^js document]
   (reset! !jvm-port port)
   ;; session/load has no response timeout, and a first load can take minutes.
-  ;; Tell the user before the wait.
-  (when channel
-    (.appendLine channel
-                 "CG map (JVM): loading session — cached layers arrive in seconds; a first-run full analysis takes minutes"))
   (post-status! panel "loading session (a first-run full analysis takes minutes)")
   (try
-    (let [sid (await (ensure-map-session! port))
-          r (await (jvm/run->layers port sid text filename {:limit jvm/default-row-limit}))]
-      (if (:expired r)
-        (do (reset! !map-session nil)
-            (let [sid2 (await (ensure-map-session! port))
-                  r2 (await (jvm/run->layers port sid2 text filename {:limit jvm/default-row-limit}))]
-              (remember-fetched-vars! r2)
-              (render-jvm-result! panel channel r2)))
-        (do (remember-fetched-vars! r)
-            (render-jvm-result! panel channel r))))
+    (let [r (await (with-tab-session! port
+                     (fn [send sid]
+                       (jvm-client/load-layers send sid (.getText document)
+                                               (path/basename (.. document -uri -fsPath))
+                                               {:limit jvm-client/default-row-limit}))))]
+      (remember-fetched-vars! r)
+      (render-jvm-result! panel channel r))
     (catch :default e
-      (when channel (.appendLine channel (str "CG map (JVM): " (.-message e))))
       (vscode/window.showErrorMessage (str "CG map (JVM) failed: " (.-message e))))))
 
 (defn ^:async handle-viewport-settled!
@@ -145,7 +115,8 @@
       (swap! !refetch-gen inc)
       (let [gen @!refetch-gen]
         (try
-          (let [r (await (jvm/refetch-layers port sid vars {:bbox bbox :limit jvm/default-row-limit}))]
+          (let [r (await (jvm-client/fetch-layers (jvm-client/send-to port nil) sid vars
+                                                  {:bbox bbox :limit jvm-client/default-row-limit}))]
             (cond
               (:expired r)
               (do (reset! !map-session nil)
@@ -168,47 +139,91 @@
                                 :model (get-in @!state [:editor/run-models uri-str])
                                 :file (path/basename file)})))
 
-(defn ^:async route-and-run!
-  "Starts the JVM backend when the run can need it, then runs the .cg on
-   the route that lane/route-map-run picks."
-  [^js panel ^js channel !state ^js cg-uri text flow]
-  (let [needs-jvm? (lane/flow-needs-jvm? flow)]
-    (when (or needs-jvm? (runtime/wants-jvm?))
-      (await (runtime/ensure-backend! !state channel)))
-    (let [{:keys [resolved reachable port]} (await (runtime/resolve-map-target !state))
-          lane (lane/route-map-run
-                {:needs-jvm? needs-jvm?
-                 :backend-reachable? reachable
-                 :resolved-runtime (if (= "jvm" resolved) :jvm :js)})]
-      (when channel
-        (.appendLine channel (str "CG map: " (.-fsPath cg-uri) " → route " lane
-                                  " (resolved=" resolved ", reachable=" reachable ")")))
-      (cond
-        (= lane :js)  (post-js-run! !state panel cg-uri text flow)
-        (= lane :jvm) (do (reset! !run-docs [])
-                          (await (run-jvm-feed! panel channel port text
-                                                (path/basename (.-fsPath cg-uri)))))
-        (= lane :unsupported) (post-needs-backend! panel channel cg-uri)
-        (= lane :refused)     (post-refused! panel channel)))))
+(defn ^:async run-js! [!state ^js panel ^js document]
+  (let [text (.getText document)
+        ^js uri (.-uri document)]
+    (try
+      (post-js-run! !state panel uri text (await (extract/extract-models text)))
+      (catch :default e
+        (run-status/post! !state (str uri)
+                          #js {:type "cg/run-error"
+                               :message (str "the parser failed: " (.-message e))})))))
 
-(defn- resolve-run!
-  "Reads and parses the active .cg, then routes it to a backend. Posts a status
-   when no .cg is in view."
-  [^js panel ^js channel !state]
-  (let [^js cg-uri (doc/active-cg-uri)]
-    (if-not cg-uri
-      (do (reset! !last-run nil)
-          (post-status! panel "no .cg in view — open one and re-run CG: Open Map"))
-      (-> (vscode/workspace.openTextDocument cg-uri)
-          (.then (fn [^js doc]
-                   (let [text (.getText doc)]
-                     (-> (extract/extract-models text)
-                         (.then (fn [flow]
-                                  (route-and-run! panel channel !state cg-uri text flow)))))))
-          (.catch (fn [^js e]
-                    (when channel (.appendLine channel (str "CG map: parse failed — " (.-message e))))
-                    (vscode/window.showErrorMessage
-                     (str "CG map: parse failed for " (.-fsPath cg-uri) ": " (.-message e)))))))))
+(defn- jvm-run-request [!state ^js document]
+  (let [^js cg-uri (.-uri document)
+        model (get-in @!state [:editor/run-models (str cg-uri)])
+        req #js {:code (.getText document) :filename (path/basename (.-fsPath cg-uri))}]
+    (when model (aset req "opts" #js {:model model}))
+    req))
+
+(defn- end-jvm-run! [^js panel post file ^js res]
+  (let [layers (run-js/run-result->layers nil res)
+        n (aget res "count")]
+    (doseq [m (relay/canvas-messages #js {:type "cg/run-ended" :outcome "success" :count n
+                                          :layer (some-> (last layers) (aget "var"))
+                                          :runtime "JVM"}
+                                     file)]
+      (post m))
+    (if (pos? (.-length layers))
+      (stash-and-post! panel #js {:type "cg/layers" :layers layers})
+      (post-status! panel (str "run ok (" n " result(s)), no map layer")))))
+
+(defn ^:async run-jvm!
+  "Runs `document` in the JVM session of the tab, so that its datasets stay
+   there."
+  [!state ^js panel ^js document port]
+  (let [^js uri (.-uri document)
+        file (.-fsPath uri)
+        post (fn [m] (run-status/post! !state (str uri) m))
+        fail! (fn [message]
+                (post #js {:type "cg/run-error" :message message})
+                (vscode/window.showErrorMessage (str "CG map run failed: " message)))]
+    (reset! !jvm-port port)
+    ;; The viewport refetch belongs to Show Datasets.
+    (reset! !last-vars nil)
+    (post #js {:type "cg/run-started" :file file :runtime "JVM"})
+    (post-status! panel "running in the JVM session")
+    (try
+      (let [req (jvm-run-request !state document)
+            on-event (fn [evt] (post #js {:type "cg/trace-event" :event evt}))
+            r (await (with-tab-session! port (fn [_ sid] (jvm-client/run-in-session port sid req on-event))))]
+        (if-let [res (:result r)]
+          (end-jvm-run! panel post file res)
+          (fail! (:error r))))
+      (catch :default e (fail! (.-message e))))))
+
+(defn- backend-stage
+  "The on-stage fn of runtime/ensure-backend! for a run of the document
+   `uri-str`: the boot of the backend shows as a stage of the run."
+  [!state uri-str]
+  (fn [state]
+    (run-status/post! !state uri-str
+                      #js {:type "cg/trace-event"
+                           :event #js {:kind "stage" :label "start the JVM backend"
+                                       :state state :ts (js/Date.now)}})))
+
+(defn ^:async run-route!
+  "lane/execute-route of the runtime choice, with the :port of the backend.
+   An explicit jvm choice starts the backend. auto uses it only when it is up,
+   because a first boot takes minutes."
+  [!state uri-str]
+  (when (runtime/jvm-choice?)
+    (await (runtime/ensure-backend! !state (backend-stage !state uri-str))))
+  (let [{:keys [reachable port]} (await (runtime/resolve-map-target !state))]
+    (assoc (lane/execute-route (:runtime/choice @!state) reachable) :port port)))
+
+(defn- request! [!state ^js document runtime]
+  (run-status/requested! !state (str (.-uri document)) (.. document -uri -fsPath) runtime))
+
+(defn ^:async run-in-tab! [!state ^js panel ^js document]
+  (request! !state document (runtime/config-runtime))
+  (let [route (await (run-route! !state (str (.-uri document))))]
+    (cond
+      (:refused route) (do (post-refused! panel)
+                           (run-status/post! !state (str (.-uri document))
+                                             #js {:type "cg/run-error" :message (:reason route)}))
+      (= "jvm" (:runtime route)) (await (run-jvm! !state panel document (:port route)))
+      :else (await (run-js! !state panel document)))))
 
 (defn ^:async answer-module-read!
   "Answers cg/read-module of the page with the text of the module, resolved
@@ -240,33 +255,24 @@
       (run-status/post! !state uri m))
     (when end? (swap! !run-docs (fn [ds] (vec (rest ds)))))))
 
-(defn- handle-message!
-  "Handles a message from the webview. The messages of a JS run also go to the
-   canvas of its document."
-  [!state ^js panel ^js channel ^js msg]
+(defn- handle-message! [!state ^js panel ^js msg]
   (case (.-type msg)
     "cg/ready"            (do (reset! !ready true)
                               (post-pending! panel))
     "cg/read-module"      (answer-module-read! panel msg)
-    "cg/viewport-settled" (handle-viewport-settled! panel channel (.-bbox msg))
+    "cg/viewport-settled" (handle-viewport-settled! panel (:runtime/output-channel @!state) (.-bbox msg))
     ("cg/run-started" "cg/trace-event") (relay! !state msg false)
-    "cg/run-ended"        (do (.appendLine channel (str "CG map: run ok — " (.-count msg) " result(s)"
-                                                        (if (.-layer msg)
-                                                          (str ", layer cgdata-" (.-layer msg))
-                                                          ", no map layer (report/scalar/no geometry)")))
-                              (relay! !state msg true))
-    "cg/run-error"        (do (.appendLine channel (str "CG map: run FAILED — " (.-message msg)))
-                              (relay! !state msg true)
+    "cg/run-ended"        (relay! !state msg true)
+    "cg/run-error"        (do (relay! !state msg true)
                               (vscode/window.showErrorMessage (str "CG map run failed: " (.-message msg))))
     ;; Before cg/ready, only the boot failure has no :level, and a run that
     ;; waits for the boot never starts. A console line of the page has a :level.
     "cg/map-error"        (if (or @!ready (.-level msg))
-                            (.appendLine channel (str "CG map: page " (or (.-level msg) "error")
-                                                      ": " (.-error msg)))
-                            (do (.appendLine channel (str "CG map: map init FAILED — " (.-error msg)))
-                                (relay! !state #js {:type "cg/run-error"
-                                                    :message (str "the CG Map tab did not start: " (.-error msg))}
-                                        true)))
+                            (run-status/post! !state (:uri (first @!run-docs))
+                                              (relay/page-error-output msg))
+                            (let [message (str "the CG Map tab did not start: " (.-error msg))]
+                              (when (empty? @!run-docs) (vscode/window.showErrorMessage message))
+                              (relay! !state #js {:type "cg/run-error" :message message} true)))
     nil))
 
 (defn- serve-html! [^js webview roots port {:keys [public-dir wasmts-dir grammar-dir]}]
@@ -286,7 +292,6 @@
 
 (defn- build-panel! [!state keep-focus?]
   (let [^js context (:extension/context @!state)
-        ^js channel (:runtime/output-channel @!state)
         {:keys [public-dir wasmts-dir grammar-dir cg-dist-dir] :as dirs} (resolve-dirs (.-extensionUri context))
         ^js panel (vscode/window.createWebviewPanel
                    "cg.mapView"
@@ -302,69 +307,111 @@
     (-> server
         (.then (fn [^js srv] (serve-html! webview roots (.. srv address -port) dirs)))
         (.catch (fn [^js e] (vscode/window.showErrorMessage (str "CG map: the page did not load: " (.-message e))))))
-    (.onDidReceiveMessage webview (fn [^js msg] (handle-message! !state panel channel msg)))
+    (.onDidReceiveMessage webview (fn [^js msg] (handle-message! !state panel msg)))
     (.onDidDispose panel (fn [] (.then server (fn [^js srv] (.close srv)) (fn [_] nil))
+                          (dotimes [_ (count @!run-docs)]
+                            (relay! !state #js {:type "cg/run-error" :message "the CG Map tab closed"} true))
                           (reset! !panel nil) (reset! !ready false)
-                          (reset! !last-run nil) (reset! !run-docs []) (reset! !map-session nil)
+                          (reset! !last-run nil) (reset! !map-session nil)
                           (reset! !jvm-port nil) (reset! !last-vars nil)
                           (reset! !refetch-gen 0)))
     panel))
 
 (defn- ensure-panel!
-  "The map tab, created when there is none. `keep-focus?` leaves the focus in
-   the active editor."
+  "`keep-focus?` leaves the focus in the active editor."
   [!state keep-focus?]
-  (or @!panel
-      (let [panel (build-panel! !state keep-focus?)]
-        (when-let [^js channel (:runtime/output-channel @!state)]
-          (.appendLine channel "CG map: opening..."))
-        (reset! !ready false)
-        (reset! !panel panel))))
+  (or @!panel (reset! !panel (build-panel! !state keep-focus?))))
 
-(defn open-map-webview!
-  "The command handler. Reveals the map tab or creates it, then runs the active
-   .cg."
-  [!state & _]
-  (let [^js channel (:runtime/output-channel @!state)
-        existing @!panel
+(defn- with-active-cg! [^js panel f]
+  (if-let [^js uri (doc/active-cg-uri)]
+    (.then (vscode/workspace.openTextDocument uri) f)
+    (do (reset! !last-run nil)
+        (post-status! panel "no .cg in view. Open one and run the command again."))))
+
+(defn- reveal-tab! [!state]
+  (let [existing @!panel
         ^js panel (ensure-panel! !state false)]
     (when existing (.reveal panel vscode/ViewColumn.Beside))
-    (resolve-run! panel channel !state)))
+    panel))
 
-(defn ^:async run-document!
-  "Runs `document` on the JS backend in the CG Map tab. The tab opens beside the
-   canvas and leaves it the focus."
-  [!state ^js document]
-  (let [text (.getText document)
-        ^js uri (.-uri document)]
-    (try
-      (let [flow (await (extract/extract-models text))
-            existing @!panel
-            ^js panel (ensure-panel! !state true)]
-        (when (and existing (not (.-visible panel)))
-          (.reveal panel vscode/ViewColumn.Beside true))
-        (post-js-run! !state panel uri text flow))
-      (catch :default e
-        (run-status/post! !state (str uri)
-                          #js {:type "cg/run-error"
-                               :message (str "the parser failed: " (.-message e))})))))
+(defn- canvas-tab! [!state]
+  (let [existing @!panel
+        ^js panel (ensure-panel! !state true)]
+    (when (and existing (not (.-visible panel)))
+      (.reveal panel vscode/ViewColumn.Beside true))
+    panel))
 
-(defn- run-active-js!
-  "Runs the .cg in view on the JS backend, in the CG Map tab."
-  [!state]
+(defn open-map-webview! [!state & _]
+  (let [panel (reveal-tab! !state)]
+    (with-active-cg! panel (fn [document] (run-in-tab! !state panel document)))))
+
+(defn ^:async run-document! [!state ^js document]
+  (await (run-in-tab! !state (canvas-tab! !state) document)))
+
+(defn- requested
+  "A fn like `run` that first posts the request line of `runtime`. `run`
+   takes the state, the tab and the document."
+  [run runtime]
+  (fn [!state panel ^js document]
+    (request! !state document runtime)
+    (run !state panel document)))
+
+(defn- run-active!
+  "`label` names the command in the message when no .cg is in view."
+  [!state run label]
   (if-let [^js uri (doc/active-cg-uri)]
-    (-> (vscode/workspace.openTextDocument uri)
-        (.then (fn [^js document] (run-document! !state document))))
-    (when-let [^js channel (:runtime/output-channel @!state)]
-      (.appendLine channel "CG: Run (JS) — no .cg in view"))))
+    (.then (vscode/workspace.openTextDocument uri)
+           (fn [^js document] (run !state (canvas-tab! !state) document)))
+    (vscode/window.showInformationMessage (str label ": no .cg in view"))))
+
+(defn ^:async jvm-port!
+  "Starts the JVM backend when it is down. Gives its port, or nil after an
+   error message that names the command `label`. `on-stage` goes to
+   runtime/ensure-backend!. It is nil when no run follows."
+  [!state ^js panel label on-stage]
+  (when panel (post-status! panel "connecting to the JVM backend (a first boot takes 1 to 3 min)"))
+  (let [{:keys [reachable port]} (await (runtime/ensure-backend! !state on-stage))]
+    (if reachable
+      port
+      (do (vscode/window.showErrorMessage
+           (str label " needs the JVM backend, and it did not start. See the CG output."))
+          (when panel (post-status! panel "the JVM backend did not start"))
+          nil))))
+
+(defn- show-datasets! [!state & _]
+  (let [panel (reveal-tab! !state)]
+    (with-active-cg!
+     panel
+     (fn ^:async show [^js document]
+       (when-let [port (await (jvm-port! !state panel "CG: Show Datasets" nil))]
+         (await (run-jvm-feed! panel (:runtime/output-channel @!state) port document)))))))
+
+(defn ^:async run-jvm-now! [!state ^js panel ^js document]
+  (if-let [port (await (jvm-port! !state panel "CG: Eval (JVM)"
+                                  (backend-stage !state (str (.-uri document)))))]
+    (await (run-jvm! !state panel document port))
+    (run-status/post! !state (str (.-uri document))
+                      #js {:type "cg/run-error" :message "the JVM backend did not start"})))
+
+(defn- js-state []
+  (cond
+    (and @!panel @!ready) "ready"
+    @!panel "starting"
+    :else "closed"))
+
+(defn ^:async refresh-runtime! [!state & _]
+  (let [{:keys [choice resolved reachable port]} (await (runtime/probe-runtime! !state))]
+    (vscode/window.showInformationMessage
+     (lane/runtime-report choice resolved (js-state) reachable port))))
 
 (defn register-run-commands!
-  "`CG: Eval (JS)` and `CG: Run`. The JS backend is the CG Map tab, because only
-   a webview loads wasmts the way the web app does."
+  "The JS backend is the CG Map tab, because only a webview loads wasmts the
+   way the web app does."
   [!state]
-  (lc/register-command! !state "cg.evalJs" run-active-js!)
-  (lc/register-command! !state "cg.runEval"
-                        (fn [state]
-                          (if (= "jvm" (or (:runtime/resolved @state) (:runtime/choice @state)))
-                            (runtime/run-eval-jvm! state)
-                            (run-active-js! state)))))
+  (lc/register-command! !state "cg.evalJs"
+                        (fn [state] (run-active! state (requested run-js! "js") "CG: Eval (JS)")))
+  (lc/register-command! !state "cg.evalJvm"
+                        (fn [state] (run-active! state (requested run-jvm-now! "jvm") "CG: Eval (JVM)")))
+  (lc/register-command! !state "cg.refreshRuntime" refresh-runtime!)
+  (lc/register-command! !state "cg.runEval" (fn [state] (run-active! state run-in-tab! "CG: Run")))
+  (lc/register-command! !state "cg.showDatasets" show-datasets!))

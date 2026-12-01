@@ -15,7 +15,7 @@
 (defonce !app-db
   (atom {:extension/context       nil
          :extension/disposables   []
-         :runtime/choice          "auto"
+         :runtime/choice          "jvm"
          :runtime/resolved        nil
          :runtime/status-bar      nil
          :runtime/output-channel  nil
@@ -30,6 +30,14 @@
     (set! (.-command bar) "cg.showRunStatus")
     (lc/push-disposable! !state bar)
     (swap! !state assoc :run-status/bar bar)))
+
+(defn- create-run-channel!
+  "The CG Run output channel: the lines of each run, on both runtimes. The CG
+   channel keeps the log of the extension."
+  [!state]
+  (let [^js ch (vscode/window.createOutputChannel "CG Run")]
+    (lc/push-disposable! !state ch)
+    (swap! !state assoc :run-status/channel ch)))
 
 (defn- show-run-status! [!state]
   (if-let [^js panel (:run-status/panel @!state)]
@@ -53,6 +61,7 @@
 
     (runtime/init-runtime! !state)
     (create-run-status-bar! !state)
+    (create-run-channel! !state)
     (runtime/register-runtime-commands! !state)
     (lc/register-command! !state "cg.openMap"
                           exec-webview/open-map-webview!)
