@@ -87,7 +87,8 @@
   (let [response (api/execute-code (mock-request {:code two-models-code
                                                   :opts {:model "first-model"}}))]
     (is (= 200 (:status response)) (str "body: " (:body response)))
-    (is (= 2 (get-in response [:body :count])) "first-model reads pts, two points")))
+    (is (= 2 (get-in response [:body :count])) "first-model reads pts, two points")
+    (is (= 1 (#'api/result-count {:a 1 :b 2})) "a map is one result, as on JS")))
 
 (defn- poll-result
   "Poll the result endpoint until the execution leaves :running (or ~20s)."

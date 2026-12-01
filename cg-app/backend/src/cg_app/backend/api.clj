@@ -258,7 +258,7 @@
 (defn- result-count [results]
   (cond
     (ds/dataset? results) (ds/row-count results)
-    (coll? results) (count results)
+    (sequential? results) (count results)
     (some? results) 1
     :else 0))
 
