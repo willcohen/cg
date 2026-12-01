@@ -28,6 +28,7 @@
      ["/create" {:post api/session-create}]
      ["/delete" {:delete api/session-delete}]
      ["/load" {:post api/session-load}]
+     ["/repl" {:post api/session-repl}]
      ["/vars" {:get api/session-vars}]]
     ["/data/:var" {:post api/data-var}]]])
 

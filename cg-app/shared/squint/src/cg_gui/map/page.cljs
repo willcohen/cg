@@ -5,9 +5,9 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg-gui.map.page
-  "The page of the cg-vscode CG Map tab. It runs a .cg on the JS backend and
-   draws the layers of a run or of cg/layers. `post` sends a message to the
-   host."
+  "The page of the cg-vscode CG Map tab. It runs a .cg on the JS backend,
+   draws the layers of a run or of cg/layers, and evaluates the forms of the
+   JS REPL. `post` sends a message to the host."
   (:require [cg-gui.map.core :as mc]
             [cg-gui.map.popup :as popup]
             [cg-gui.map.queue :as queue]
@@ -188,6 +188,12 @@
     (finally
       (reset! !in-run false))))
 
+(defn- ^:async repl-eval! [{:keys [mod read-module post]} ^js m]
+  (let [r (await (run-js/repl-eval! mod (.-code m) read-module))]
+    (aset r "type" "cg/repl-result")
+    (aset r "id" (.-id m))
+    (post r)))
+
 (defn- ^:async boot!
   "Gives the context of a job."
   [^js opts]
@@ -215,6 +221,7 @@
                          (let [m (.-data e)]
                            (case (when m (.-type m))
                              "cg/run" (queue/enqueue! jobs run-cg! m)
+                             "cg/repl-eval" (queue/enqueue! jobs repl-eval! m)
                              "cg/layers" (let [ls (.-layers m)
                                                text (str (.-length ls) " layer(s) from the JVM session")]
                                            (.then boot (fn [ctx] (show-layers! ctx ls text))))

@@ -17,6 +17,7 @@
             [cg.dataset :as ds]
             [charred.api :as charred]
             [cheshire.core :as cheshire]
+            [nrepl.core :as nrepl]
             [ring.core.protocols :as protocols]))
 
 (set! *warn-on-reflection* true)
@@ -220,6 +221,167 @@
           (is (re-find #"\"kind\":\"output\"[^\n]*printed by an op" out) "the printed text of an op")
           (is (= 2 (get-in (api/execution-result {:path-params {:id id}}) [:body :result :count]))
               "two input points -> two buffered rows"))))))
+
+(defn- with-project [files f]
+  (let [root (str (java.nio.file.Files/createTempDirectory
+                   "cg-root" (make-array java.nio.file.attribute.FileAttribute 0)))]
+    (try
+      (doseq [[path text] files]
+        (io/make-parents root path)
+        (spit (io/file root path) text))
+      (f root)
+      (finally
+        (run! #(.delete ^java.io.File %) (reverse (file-seq (io/file root))))))))
+
+(def ^:private project-files
+  "A project outside the cg folder, which its main file reads by relative paths."
+  {"lib/roads.cg" "(ns roads)\n(def lanes 3)\n"
+   "data/note.txt" "hello"})
+
+(def ^:private project-main-code
+  "(require '[cg.feature :as f] '[cg.geo :as geo] '[cg.run :as run])
+(require '[cg.macros :refer [item->]])
+(run/load-module \"lib/roads.cg\")
+(require '[roads])
+(def note (slurp \"data/note.txt\"))
+(def pts (mapv (fn [i] (f/point i i)) (range roads/lanes)))
+(def model (item-> :pts (geo/buffer 1)))")
+
+(deftest session-execution-resolves-paths-against-the-root-test
+  (with-project project-files
+    (fn [root]
+      (with-session
+        (fn [sid]
+          (let [r (session-execution sid {:code project-main-code :root root})
+                ctx (:sci-ctx (get @api/sessions sid))]
+            (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
+            (is (= 3 (get-in r [:body :result :count])) "the run sees the def of the module")
+            (is (= "hello" (run/eval-cg* ctx "note")) "slurp reads a file under the root")
+            (is (= (.getAbsolutePath (io/file root "lib/roads.cg"))
+                   (:path (run/eval-cg* ctx "(cg.run/load-module \"lib/roads.cg\")")))
+                "a later eval resolves like the last run")))))))
+
+(deftest session-load-resolves-paths-against-the-root-test
+  (with-project (assoc project-files "deps.edn" "{:root true}")
+    (fn [root]
+      (with-session
+        (fn [sid]
+          (let [ctx (:sci-ctx (get @api/sessions sid))
+                read-deps #(run/eval-cg* ctx "(slurp \"deps.edn\")")]
+            (is (= (slurp (io/file api/cg-project-root "deps.edn")) (read-deps))
+                "with no root, the file of the cg project")
+            (let [r (api/session-load {:headers {"x-session-id" sid}
+                                       :body {:code project-main-code :filename "main.cg" :root root}})]
+              (is (= 200 (:status r)) (str "body: " (:body r)))
+              (is (= 3 (count (run/eval-cg* ctx "pts"))))
+              (is (= "hello" (run/eval-cg* ctx "note")))
+              (is (= "{:root true}" (read-deps)) "the root comes before the cg project"))))))))
+
+(defn- repl-port [sid]
+  (let [r (api/session-repl {:headers {"x-session-id" sid}})]
+    (is (= 200 (:status r)) (str "body: " (:body r)))
+    (get-in r [:body :port])))
+
+(defn- repl-eval [port code]
+  (with-open [^java.io.Closeable conn (nrepl/connect :port port)]
+    (doall (nrepl/message (nrepl/client conn 10000) {:op "eval" :code code}))))
+
+(deftest session-repl-evaluates-in-the-session-test
+  (with-session
+    (fn [sid]
+      (session-execution sid {:code layer-models-code})
+      (let [port (repl-port sid)]
+        (is (pos-int? port))
+        (is (= port (repl-port sid)) "one server for each session")
+        (is (= [2] (nrepl/response-values
+                    (repl-eval port "(ds/row-count (get cg.session/results \"dots\"))")))
+            "the datasets of the last run")
+        (is (= (str ":hi" (System/lineSeparator))
+               (apply str (keep :out (repl-eval port "(println :hi)"))))
+            "the output goes to the REPL client")
+        (repl-eval port "(def from-repl 7)")
+        (is (= 7 (run/eval-cg* (:sci-ctx (get @api/sessions sid)) "from-repl"))
+            "a REPL def goes into the session")))))
+
+(deftest a-session-with-a-repl-prints-in-a-load-and-in-a-run-test
+  (with-session
+    (fn [sid]
+      (repl-port sid)
+      (is (= 200 (:status (api/session-load {:headers {"x-session-id" sid}
+                                             :body {:code "(println 1)" :filename "p.cg"}})))
+          "outside an nREPL eval, a print goes to *out*")
+      (let [start (api/execution-start {:headers {"x-session-id" sid}
+                                        :body {:code (str "(println \"hello from the run\")\n"
+                                                          printing-op-code)}})
+            trace-response (api/execution-trace {:path-params {:id (get-in start [:body :execution-id])}})
+            baos (java.io.ByteArrayOutputStream.)]
+        (protocols/write-body-to-stream (:body trace-response) trace-response baos)
+        (let [out (.toString baos "UTF-8")]
+          (is (re-find #"\"kind\":\"output\"[^\n]*hello from the run" out))
+          (is (re-find #"\"kind\":\"output\"[^\n]*printed by an op" out) "a flow thread"))))))
+
+(deftest with-out-str-gets-each-print-of-a-session-test
+  (with-session
+    (fn [sid]
+      (is (= (str "x1" (System/lineSeparator) "2" (System/lineSeparator))
+             (run/eval-cg* (:sci-ctx (get @api/sessions sid))
+                           "(with-out-str (printf \"x%s\" 1) (newline) (println 2) (flush))"))
+          "with no REPL"))))
+
+(defn- connect ^java.net.Socket [port]
+  (doto (java.net.Socket. "127.0.0.1" (int port)) (.setSoTimeout 5000)))
+
+(defn- clients-of [sid] @(get-in @api/sessions [sid :repl :clients]))
+
+(defn- wait-until
+  "True when (pred) holds within 5 s."
+  [pred]
+  (loop [i 0]
+    (cond (pred) true
+          (< i 100) (do (Thread/sleep 50) (recur (inc i)))
+          :else false)))
+
+(deftest a-connected-repl-client-keeps-the-session-test
+  (with-session
+    (fn [sid]
+      (let [port (repl-port sid)
+            client (connect port)
+            old! #(swap! api/sessions assoc-in [sid :last-access] 0)]
+        (is (wait-until #(seq (clients-of sid))) "the server sees the client")
+        (old!)
+        (#'api/expire-sessions!)
+        (is (contains? @api/sessions sid) "the session stays while the client is connected")
+        (.close client)
+        (is (wait-until #(empty? (clients-of sid))) "the server sees the client leave")
+        (#'api/expire-sessions!)
+        (is (contains? @api/sessions sid) "the wait starts again when the client leaves")
+        (old!)
+        (#'api/expire-sessions!)
+        (is (not (contains? @api/sessions sid)) "then it expires")
+        (is (thrown? java.net.ConnectException (connect port)) "with its server")))))
+
+(deftest session-delete-stops-the-repl-test
+  (let [sid (get-in (api/session-create {}) [:body :session-id])
+        port (repl-port sid)
+        client (connect port)
+        clients (get-in @api/sessions [sid :repl :clients])]
+    (is (wait-until #(seq @clients)) "the server sees the client")
+    (api/session-delete {:headers {"x-session-id" sid}})
+    (is (= -1 (.read (.getInputStream client))) "the open connection closes")
+    (is (wait-until #(empty? @clients)) "the server sees the client leave")
+    (is (not (contains? @api/sessions sid)) "the client that leaves does not bring the session back")
+    (is (thrown? java.net.ConnectException (connect port)))))
+
+(deftest a-session-deleted-during-the-repl-start-stays-deleted-test
+  (let [sid (get-in (api/session-create {}) [:body :session-id])
+        start @#'api/start-repl-server!
+        !port (atom nil)]
+    (with-redefs [api/start-repl-server! (fn [ctx left!]
+                                           (api/session-delete {:headers {"x-session-id" sid}})
+                                           (doto (start ctx left!) (->> :port (reset! !port))))]
+      (is (= 404 (:status (api/session-repl {:headers {"x-session-id" sid}})))))
+    (is (not (contains? @api/sessions sid)))
+    (is (thrown? java.net.ConnectException (connect @!port)) "its server closes")))
 
 (deftest execution-trace-unknown-id-test
   (is (= 404 (:status (api/execution-trace {:path-params {:id "nope"}}))))

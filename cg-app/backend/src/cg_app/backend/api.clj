@@ -8,7 +8,9 @@
   "API handlers for the CG backend. A run gives a summary and the GeoJSON of
    its map-layer and dataset results (see wire-result). A client gets the
    rows of one dataset through /api/data/:var."
-  (:require [cg.run :as run]
+  (:require [babashka.nrepl.impl.server :as nrepl-impl]
+            [babashka.nrepl.server.middleware :as nrepl-mw]
+            [cg.run :as run]
             [cg.geo :as geo]
             [cg.dsl :as dsl]
             [cg.dataset :as ds]
@@ -19,6 +21,7 @@
             [sci.lang]
             [charred.api :as charred]
             [clojure.core.async :as async]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
             [ring.core.protocols :as protocols]))
@@ -28,7 +31,8 @@
 (defonce sessions (atom {}))
 
 (def cg-project-root
-  "Root of the CG core project. load-module paths resolve relative to this."
+  "Root of the CG core project. session-input reads a relative path here when
+   the root of the session does not have it."
   (let [cwd (System/getProperty "user.dir")
         parent (.getParent (java.io.File. ^String cwd))]
     (cond
@@ -44,27 +48,66 @@
         (map str (keys dsl/cg-namespaces))))
 
 (def ^:private session-ttl-ms
-  "Sessions expire after 30 minutes of inactivity."
+  "Sessions expire after 30 minutes of inactivity. A session stays while a
+   client of its REPL is connected (see expire-sessions!)."
   (* 30 60 1000))
 
 (defn- now-ms [] (System/currentTimeMillis))
 
-(defn- resolve-cg-path
-  "Resolves a relative path against the CG project root when the file exists
-   there. Else returns `path`."
-  [path]
+(defn- swap-session!
+  "(apply f session args) for the session `sid` when it exists, so that a
+   session that went does not come back. Gives the sessions."
+  [sid f & args]
+  (swap! sessions #(cond-> % (contains? % sid) (update sid (fn [s] (apply f s args))))))
+
+(defn- file-under
+  "The absolute path of `path` under the directory `dir` when that file
+   exists, else nil."
+  [dir path]
+  (when dir
+    (let [f (java.io.File. ^String dir ^String path)]
+      (when (.exists f)
+        (.getAbsolutePath f)))))
+
+(defn- session-input
+  "What the session `sid` reads for `path`: an absolute path as it is, else the
+   file under the :root of the session, else the file under the CG project
+   root, else the classpath resource of the library as cg.run/module-text
+   finds it, else `path`."
+  [sid path]
   (let [f (java.io.File. ^String path)]
     (if (.isAbsolute f)
       path
-      (let [cg-file (java.io.File. ^String cg-project-root ^String path)]
-        (if (.exists cg-file)
-          (.getAbsolutePath cg-file)
-          path)))))
+      ;; The root is read at each call, because a later request can change it.
+      (or (file-under (get-in @sessions [sid :root]) path)
+          (file-under cg-project-root path)
+          (when-not (.exists f)
+            (io/resource (str/replace-first path #"^src/" "")))
+          path))))
+
+(defn- set-session-root!
+  "The last root wins, so a later REPL eval resolves paths like the last run."
+  [sid root]
+  (when root
+    (swap-session! sid assoc :root root)))
+
+(defn- sci-out-printer
+  "`f` with *out* bound to sci/out when sci/out holds a Writer: an nREPL eval
+   binds it to its client, and with-out-str to its buffer. Else `f` prints to
+   *out*: in a load, in a run and on the threads of its flow. The cg context
+   prints with the JVM fns, which write to *out*."
+  [f]
+  (fn [& xs]
+    (let [w @sci/out]
+      (if (instance? java.io.Writer w)
+        (binding [*out* w] (apply f xs))
+        (apply f xs)))))
 
 (defn- new-session
-  "Creates a session with its own SCI context. Overrides load-module and slurp
-   to resolve paths against the CG project root."
-  []
+  "Creates the session `sid` with its own SCI context. Overrides load-module
+   and slurp to read paths as session-input does, and the print fns to print
+   to sci/out when it holds a Writer (see sci-out-printer)."
+  [sid]
   (let [ctx (dsl/create-cg-context)
         env (:env ctx)
         ;; path -> content hash. Record the path before the eval, or two
@@ -73,8 +116,9 @@
         loaded (atom {})]
     (swap! env assoc-in [:namespaces 'cg.run 'load-module]
            (fn [path]
-             (let [resolved (resolve-cg-path path)
-                   content (slurp resolved)
+             (let [input (session-input sid path)
+                   resolved (str input)
+                   content (slurp input)
                    h (hash content)]
                (when-not (= h (get @loaded resolved))
                  (swap! loaded assoc resolved h)
@@ -86,20 +130,37 @@
                {:path resolved})))
     (swap! env assoc-in [:namespaces 'clojure.core 'slurp]
            (fn [path & opts]
-             (apply slurp (resolve-cg-path path) opts)))
+             (apply slurp (session-input sid path) opts)))
+    (swap! env update-in [:namespaces 'clojure.core] merge
+           (update-vals {'println println 'print print 'prn prn 'pr pr
+                         'printf printf 'newline newline 'flush flush}
+                        sci-out-printer))
     {:sci-ctx ctx
      :last-access (now-ms)}))
 
 (defn- touch-session!
   [sid]
-  (swap! sessions update sid assoc :last-access (now-ms)))
+  (swap-session! sid assoc :last-access (now-ms)))
+
+(defn- repl-connected? [sess]
+  (boolean (some-> (get-in sess [:repl :clients]) deref seq)))
+
+(defn- stop-repl!
+  "Closes the nREPL server of the session `sess` and its client connections."
+  [sess]
+  (when-let [{:keys [^java.net.ServerSocket socket clients]} (:repl sess)]
+    (.close socket)
+    (run! #(.close ^java.net.Socket %) @clients)))
 
 (defn- expire-sessions!
   []
-  (let [cutoff (- (now-ms) session-ttl-ms)]
-    (swap! sessions
-           (fn [m]
-             (into {} (filter (fn [[_ s]] (> (:last-access s) cutoff)) m))))))
+  (let [cutoff (- (now-ms) session-ttl-ms)
+        [old new] (swap-vals! sessions
+                              (fn [m]
+                                (into {} (filter (fn [[_ s]] (or (repl-connected? s)
+                                                                 (> (:last-access s) cutoff)))
+                                                 m))))]
+    (run! stop-repl! (vals (apply dissoc old (keys new))))))
 
 (defn- get-session-id [request]
   (get-in request [:headers "x-session-id"]))
@@ -383,12 +444,14 @@
   "POST /api/execution/start: runs the `code` of the body in the session of
    X-Session-Id (see run-in-session), in a future, and returns
    {:execution-id id}. A request with no session ID or no `code` gets 400, and
-   an unknown session gets 404. Only one execution streams at a time, and a
+   an unknown session gets 404. A `root` in the body becomes the :root of the
+   session (see session-input). Only one execution streams at a time, and a
    second gets 409."
   [request]
   (try
     (prune-executions!)
     (let [body (:body request)
+          sid (get-session-id request)
           sess (get-session! request)
           _ (when-not (:code body)
               (throw (ex-info "Provide 'code'" {:status 400})))
@@ -405,7 +468,8 @@
             {:status 409
              :body {:error "Another execution is already streaming; trace events are global, so executions serialize"
                     :live-execution-id (:id (live-execution new))}})
-        (do (trace/tap-trace ch)
+        (do (set-session-root! sid (:root body))
+            (trace/tap-trace ch)
             (future (run-execution! id body sess))
             {:status 200
              :body {:execution-id id}})))
@@ -471,34 +535,110 @@
   [_request]
   (expire-sessions!)
   (let [sid (str (java.util.UUID/randomUUID))]
-    (swap! sessions assoc sid (new-session))
+    (swap! sessions assoc sid (new-session sid))
     (log/info "Created session" sid)
     {:status 200
      :body {:session-id sid}}))
 
+(defn- tracked-client
+  "A Socket over the client socket `s`. (gone! s) runs when the client
+   leaves: at the end of its input, or when a read fails. The nREPL server
+   uses only the two streams of a client socket."
+  ^java.net.Socket [^java.net.Socket s gone!]
+  (let [raw (.getInputStream s)
+        guard (fn [read]
+                (try (let [n (long (read))]
+                       (when (neg? n) (gone! s))
+                       n)
+                     (catch java.io.IOException e (gone! s) (throw e))))
+        in (proxy [java.io.InputStream] []
+             (read
+               ([] (guard #(.read raw)))
+               ([b] (guard #(.read raw ^bytes b)))
+               ([b off len] (guard #(.read raw ^bytes b (int off) (int len)))))
+             (available [] (.available raw))
+             (close [] (.close raw)))]
+    (proxy [java.net.Socket] []
+      (getInputStream [] in)
+      (getOutputStream [] (.getOutputStream s))
+      (close [] (.close s)))))
+
+(defn- start-repl-server!
+  "Starts an nREPL server on the SCI context `ctx`, on 127.0.0.1 and a port
+   that the OS assigns. Gives {:socket :port :clients}. The atom :clients
+   holds the client sockets that are open. (left!) runs when a client
+   leaves."
+  [ctx left!]
+  (let [clients (atom #{})
+        ;; left! comes first, because a session stays while :clients has s.
+        gone! (fn [^java.net.Socket s] (left!) (swap! clients disj s) (.close s))
+        real (java.net.ServerSocket. (int 0) (int 0) (java.net.InetAddress/getByName "127.0.0.1"))
+        socket (proxy [java.net.ServerSocket] []
+                 (accept []
+                   (let [s (.accept real)]
+                     (swap! clients conj s)
+                     ;; A stop-repl! between the accept and the conj did not
+                     ;; see s.
+                     (when (.isClosed real) (gone! s))
+                     (tracked-client s gone!)))
+                 (close [] (.close real)))]
+    ;; This is babashka.nrepl.server/start-server!, with a ServerSocket that
+    ;; keeps the client sockets. That server neither keeps nor closes them.
+    (sci/future (nrepl-impl/listen (assoc ctx :sessions (atom #{})) socket
+                                   {:xform nrepl-mw/default-xform :quiet true}))
+    {:socket socket :port (.getLocalPort real) :clients clients}))
+
+(defonce ^:private repl-lock (Object.))
+
+(defn session-repl
+  "POST /api/session/repl: starts an nREPL server on the context of the
+   session, one time for each session, and gives {:port}. The REPL and the
+   runs of the session share their vars."
+  [request]
+  (try
+    (let [sess (get-session! request)
+          sid (get-session-id request)
+          repl (locking repl-lock
+                 (or (get-in @sessions [sid :repl])
+                     (let [r (start-repl-server! (:sci-ctx sess) #(touch-session! sid))]
+                       (when-not (contains? (swap-session! sid assoc :repl r) sid)
+                         (stop-repl! {:repl r})
+                         (throw (ex-info "Session not found or expired" {:status 404})))
+                       r)))]
+      (log/info "REPL of session" sid "on port" (:port repl))
+      {:status 200
+       :body {:port (:port repl)}})
+    (catch Exception e
+      (log/error e "Failed to start the session REPL")
+      {:status (or (:status (ex-data e)) 500)
+       :body {:error (.getMessage e)}})))
+
 (defn session-delete
-  "DELETE /api/session/delete - Destroy a session and free resources.
-   Session ID from X-Session-Id header."
+  "DELETE /api/session/delete: removes the session, and closes its nREPL
+   server and the connections of its clients."
   [request]
   (let [sid (get-session-id request)]
     (if (and sid (get @sessions sid))
-      (do (swap! sessions dissoc sid)
-          (log/info "Deleted session" sid)
-          {:status 200
-           :body {:status "ok"}})
+      (let [[old _] (swap-vals! sessions dissoc sid)]
+        (stop-repl! (get old sid))
+        (log/info "Deleted session" sid)
+        {:status 200
+         :body {:status "ok"}})
       {:status 404
        :body {:error "Session not found"}})))
 
 (defn session-load
   "POST /api/session/load: evaluates .cg code in the session. The body has
-   `code` and an optional `filename`."
+   `code`, an optional `filename` and an optional `root` for the session (see
+   session-input)."
   [request]
   (try
     (let [sess (get-session! request)
           sid (get-session-id request)
-          {:keys [code filename]} (:body request)
+          {:keys [code filename root]} (:body request)
           _ (when-not code
               (throw (ex-info "Provide 'code'" {:status 400})))
+          _ (set-session-root! sid root)
           label (or filename "<eval>")
           _ (log/info "Loading" label "in session" sid)
           ctx (:sci-ctx sess)

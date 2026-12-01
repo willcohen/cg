@@ -75,6 +75,16 @@
         "title": "Show Datasets (JVM)"
       },
       {
+        "command": "cg.connectRepl",
+        "category": "CG",
+        "title": "Connect REPL (JVM)"
+      },
+      {
+        "command": "cg.connectReplJs",
+        "category": "CG",
+        "title": "Connect REPL (JS)"
+      },
+      {
         "command": "cg.showRunStatus",
         "category": "CG",
         "title": "Show Run Status"

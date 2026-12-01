@@ -37,6 +37,14 @@
     (is (some? (:fc (await (jvm/fetch-dataset send "s-1" "big?" {}))))
         "a var name with ? stays in the path")))
 
+(deftest ^:async the-root-of-a-load-and-the-repl-of-a-session
+  (let [calls #js []
+        send (stub-send calls {"POST /api/session/load" (ok #js {:vars #js []})
+                               "POST /api/session/repl" (ok #js {:port 7})})]
+    (await (jvm/load-session send "s-1" "(def a 1)" "a.cg" "/w/proj"))
+    (is (= "/w/proj" (aget (aget (aget calls 0) "body") "root")))
+    (is (= {:port 7} (await (jvm/start-repl send "s-1"))))))
+
 (deftest ^:async with-session-creates-a-session-then-reuses-it
   (let [!sid (atom nil)
         calls #js []

@@ -89,7 +89,7 @@
        (kondo/lint-document! kcoll document))
      (-> (extract/extract-models text)
          (.then (fn [cg-flow]
-                  (-> (modules/follow-loaded-modules! document cg-flow)
+                  (-> (modules/follow-loaded-modules! !state document cg-flow)
                       (.then (fn [extra-ops]
                                (if (seq extra-ops)
                                  (extract/recheck

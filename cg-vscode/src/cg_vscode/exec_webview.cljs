@@ -21,7 +21,9 @@
             [cg-vscode.runtime :as runtime]
             [cg-vscode.runtime.jvm-client :as jvm-client]
             ["../../../cg-app/shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
-            [cg-vscode.doc :as doc]))
+            [cg-vscode.doc :as doc]
+            [cg-vscode.repl.calva :as calva]
+            [cg-vscode.repl.js-repl :as js-repl]))
 
 (defonce ^:private !panel (atom nil))
 (defonce ^:private !ready (atom false))
@@ -34,9 +36,15 @@
 (defonce ^:private !last-vars (atom nil))
 ;; A newer viewport refetch supersedes one in flight.
 (defonce ^:private !refetch-gen (atom 0))
-;; The message of a boot failure of the page. A later run ends at once with
-;; it, until the page gets ready after a reload.
+;; The message of a boot failure of the page. A later run or REPL eval ends
+;; at once with it, until the page gets ready after a reload.
 (defonce ^:private !boot-error (atom nil))
+;; The Promise of the nREPL server of the JS REPL, and the evals that wait
+;; for the page: id -> resolve.
+(defonce ^:private !js-repl (atom nil))
+(defonce ^:private repl-waits (js/Map.))
+(defonce ^:private !repl-seq (atom 0))
+(defonce ^:private !ready-sends (atom []))
 
 (defn- resolve-dirs [^js extension-uri]
   (let [repo (path/resolve (.-fsPath extension-uri) "..")]
@@ -92,7 +100,7 @@
     (when (and layers (pos? (.-length layers)))
       (reset! !last-vars (.map layers (fn [^js l] (aget l "var")))))))
 
-(defn ^:async run-jvm-feed! [^js panel ^js channel port ^js document]
+(defn- ^:async run-jvm-feed! [^js panel ^js channel port ^js document]
   (reset! !jvm-port port)
   ;; session/load has no response timeout, and a first load can take minutes.
   (post-status! panel "loading session (a first-run full analysis takes minutes)")
@@ -101,7 +109,8 @@
                      (fn [send sid]
                        (jvm-client/load-layers send sid (.getText document)
                                                (path/basename (.. document -uri -fsPath))
-                                               {:limit jvm-client/default-row-limit}))))]
+                                               {:limit jvm-client/default-row-limit
+                                                :root (modules/bb-root-for-document document)}))))]
       (remember-fetched-vars! r)
       (render-jvm-result! panel channel r))
     (catch :default e
@@ -165,7 +174,8 @@
 (defn- jvm-run-request [!state ^js document]
   (let [^js cg-uri (.-uri document)
         model (get-in @!state [:editor/run-models (str cg-uri)])
-        req #js {:code (.getText document) :filename (path/basename (.-fsPath cg-uri))}]
+        req #js {:code (.getText document) :filename (path/basename (.-fsPath cg-uri))
+                 :root (modules/bb-root-for-document document)}]
     (when model (aset req "opts" #js {:model model}))
     req))
 
@@ -238,10 +248,16 @@
       (= "jvm" (:runtime route)) (await (run-jvm! !state panel document (:port route)))
       :else (await (run-js! !state panel document)))))
 
-(defn ^:async answer-module-read!
+(defn- ^:async active-cg-document []
+  (when-let [^js uri (doc/active-cg-uri)]
+    (await (vscode/workspace.openTextDocument uri))))
+
+(defn- ^:async answer-module-read!
   "Answers cg/read-module of the page with the text of the module, resolved
-   against the bb root of the document of the run, as `bb run` resolves it."
-  [^js panel ^js msg]
+   against the bb root of the document of the run, as `bb run` resolves it,
+   else in the cg folder, as the JVM session does. A REPL eval has no run, so
+   it reads the modules of the active .cg."
+  [!state ^js panel ^js msg]
   (let [id (.-id msg)
         p (.-path msg)
         answer (fn [extra]
@@ -251,31 +267,66 @@
                                                       extra)))))]
     (try
       (let [uri-str (:uri (first @!run-docs))
-            ^js document (when uri-str
-                           (await (vscode/workspace.openTextDocument (vscode/Uri.parse uri-str))))
-            abs (when document (modules/resolve-module-path document p))
+            ^js document (if uri-str
+                           (await (vscode/workspace.openTextDocument (vscode/Uri.parse uri-str)))
+                           (await (active-cg-document)))
+            abs (when document (modules/resolve-module-path !state document p))
             text (when abs (modules/read-text-safe! abs))]
         (if text
           (answer #js {:text text})
-          (answer #js {:error (str "load-module " p ": no such file under the bb root of the .cg")})))
+          (answer #js {:error (str "load-module " p ": no such file under the bb root of the .cg or in cg")})))
       (catch :default e
         (answer #js {:error (str "load-module " p ": " (.-message e))})))))
 
+(defn- page-eval
+  "Sends the REPL text `code` to the page of the tab after cg/ready, as a run
+   waits for it. Gives a Promise of #js {:value :out} or #js {:err :out}."
+  [code]
+  (let [^js panel @!panel]
+    (cond
+      (nil? panel)
+      (js/Promise.resolve #js {:err "the CG Map tab is not open. Open it with CG: Open Map." :out ""})
+
+      @!boot-error
+      (js/Promise.resolve #js {:err @!boot-error :out ""})
+
+      :else
+      (js/Promise.
+       (fn [res _]
+         (let [id (swap! !repl-seq inc)
+               send #(.. panel -webview (postMessage #js {:type "cg/repl-eval" :id id :code code}))]
+           (.set repl-waits id res)
+           (if @!ready (send) (swap! !ready-sends conj send))))))))
+
+(defn- answer-repl! [^js msg]
+  (when-let [res (.get repl-waits (.-id msg))]
+    (.delete repl-waits (.-id msg))
+    (res msg)))
+
+(defn- drop-repl-waits! [message]
+  (.forEach repl-waits (fn [res _] (res #js {:err message :out ""})))
+  (.clear repl-waits))
+
 (defn- boot-failed!
-  "The page of the tab cannot get ready. The run that waits for it, and each
-   later run, ends with `message`."
+  "The page of the tab cannot get ready. The run and the REPL evals that wait
+   for it, and each later one, end with `message`."
   [!state message]
   (reset! !boot-error message)
   (when (empty? @!run-docs) (vscode/window.showErrorMessage message))
-  (relay! !state #js {:type "cg/run-error" :message message} true))
+  (relay! !state #js {:type "cg/run-error" :message message} true)
+  (reset! !ready-sends [])
+  (drop-repl-waits! message))
 
 (defn- handle-message! [!state ^js panel ^js msg]
   (case (.-type msg)
     "cg/ready"            (do (reset! !ready true)
                               (reset! !boot-error nil)
-                              (post-pending! panel))
-    "cg/read-module"      (answer-module-read! panel msg)
+                              (post-pending! panel)
+                              (doseq [send @!ready-sends] (send))
+                              (reset! !ready-sends []))
+    "cg/read-module"      (answer-module-read! !state panel msg)
     "cg/viewport-settled" (handle-viewport-settled! panel (:runtime/output-channel @!state) (.-bbox msg))
+    "cg/repl-result"      (answer-repl! msg)
     ("cg/run-started" "cg/trace-event") (relay! !state msg false)
     "cg/run-ended"        (relay! !state msg true)
     "cg/run-error"        (do (relay! !state msg true)
@@ -329,7 +380,8 @@
                           (reset! !panel nil) (reset! !ready false)
                           (reset! !last-run nil) (reset! !map-session nil)
                           (reset! !jvm-port nil) (reset! !last-vars nil)
-                          (reset! !refetch-gen 0) (reset! !boot-error nil)))
+                          (reset! !refetch-gen 0) (reset! !boot-error nil)
+                          (reset! !ready-sends []) (drop-repl-waits! "the CG Map tab closed")))
     panel))
 
 (defn- ensure-panel!
@@ -408,6 +460,47 @@
     (run-status/post! !state (str (.-uri document))
                       #js {:type "cg/run-error" :message "the JVM backend did not start"})))
 
+(defn- calva-sequence [runtime ^js document]
+  (calva/connect-sequence runtime
+                          (some-> document modules/bb-root-for-document)
+                          (some-> document .getText calva/file-ns)))
+
+(defn- ^:async connect-calva!
+  "Opens the REPL Window too, the Calva view that takes input. Both REPLs
+   listen on 127.0.0.1."
+  [repl-port sequence]
+  (await (vscode/commands.executeCommand "calva.connect"
+                                         #js {:host "127.0.0.1" :port (str repl-port)
+                                              :connectSequence sequence}))
+  (await (vscode/commands.executeCommand "calva.showReplWindow")))
+
+(defn- ^:async connect-repl! [!state & _]
+  (let [document (await (active-cg-document))]
+    ;; No panel: a status of the connect would stay on the map after it.
+    (when-let [port (await (jvm-port! !state nil "CG: Connect REPL (JVM)" nil))]
+      (let [r (await (with-tab-session! port (fn [send sid] (jvm/start-repl send sid))))]
+        (if-let [repl-port (:port r)]
+          (await (connect-calva! repl-port (calva-sequence "jvm" document)))
+          (vscode/window.showErrorMessage (str "CG: Connect REPL failed: " (:error r))))))))
+
+(defn- ^:async ensure-js-repl! []
+  (when (nil? @!js-repl)
+    ;; A failed start does not stay, so that a later connect tries again.
+    (reset! !js-repl (.catch (js-repl/start-server! page-eval)
+                             (fn [e] (reset! !js-repl nil) (throw e)))))
+  (await @!js-repl))
+
+(defn- ^:async connect-repl-js! [!state & _]
+  (let [document (await (active-cg-document))]
+    (canvas-tab! !state)
+    (let [^js srv (await (ensure-js-repl!))]
+      (await (connect-calva! (aget srv "port") (calva-sequence "js" document))))))
+
+(defn- stop-js-repl! []
+  (when-let [p @!js-repl]
+    (reset! !js-repl nil)
+    (.then p js-repl/stop-server! (fn [_] nil))))
+
 (defn- js-state []
   (cond
     (and @!panel @!ready) "ready"
@@ -429,4 +522,7 @@
                         (fn [state] (run-active! state (requested run-jvm-now! "jvm") "CG: Eval (JVM)")))
   (lc/register-command! !state "cg.refreshRuntime" refresh-runtime!)
   (lc/register-command! !state "cg.runEval" (fn [state] (run-active! state run-in-tab! "CG: Run")))
-  (lc/register-command! !state "cg.showDatasets" show-datasets!))
+  (lc/register-command! !state "cg.showDatasets" show-datasets!)
+  (lc/register-command! !state "cg.connectRepl" connect-repl!)
+  (lc/register-command! !state "cg.connectReplJs" connect-repl-js!)
+  (lc/push-disposable! !state #js {:dispose stop-js-repl!}))

@@ -65,11 +65,12 @@
                           some?)})))
 
 (defn ^:async load-layers
-  "Loads `code` in the session and fetches its dataset vars, or `:vars`, as
-   layers. Gives {:layers :warnings}, {:expired true} or {:error <msg>}."
-  [send sid code filename {:keys [vars limit]}]
+  "Loads `code` in the session, with its project dir `root`, and fetches its
+   dataset vars, or `:vars`, as layers. Gives {:layers :warnings}, {:expired
+   true} or {:error <msg>}."
+  [send sid code filename {:keys [vars limit root]}]
   (let [failed? (fn [r] (or (:expired r) (:error r)))
-        loaded (await (jvm/load-session send sid code filename))
+        loaded (await (jvm/load-session send sid code filename root))
         listed (when-not (or (failed? loaded) (seq vars))
                  (await (jvm/dataset-var-names send sid)))]
     (cond

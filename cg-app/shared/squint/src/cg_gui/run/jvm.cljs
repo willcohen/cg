@@ -34,10 +34,11 @@
         (throw (js/Error. (str "session/create HTTP " (aget res "status")))))))
 
 (defn ^:async load-session
-  "Evaluates `code` in the session. {:ok vars}."
-  [send sid code filename]
+  "Evaluates `code` in the session. {:ok vars}. `root`, when given, is
+   the project dir that the relative module paths of `code` resolve against."
+  [send sid code filename root]
   (outcome (await (send "POST" "/api/session/load" (session-headers sid)
-                        #js {:code code :filename filename}))
+                        #js {:code code :filename filename :root root}))
            "session/load"
            (fn [b] {:ok (some-> b (aget "vars"))})))
 
@@ -80,6 +81,13 @@
     (when-not (= 200 (aget res "status"))
       (throw (js/Error. (str "execution/result HTTP " (aget res "status")))))
     (aget (aget res "body") "result")))
+
+(defn ^:async start-repl
+  "{:port} of the nREPL of the session, which the backend starts one time."
+  [send sid]
+  (outcome (await (send "POST" "/api/session/repl" (session-headers sid) nil))
+           "session/repl"
+           (fn [b] {:port (aget b "port")})))
 
 (defn ^:async with-session
   "(f sid) with the session in the atom `!sid`, made when there is none, and

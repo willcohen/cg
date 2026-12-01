@@ -174,6 +174,36 @@
   (is (= "false" (rc/scalar-text false)))
   (is (= "{\"ok\":true}" (rc/scalar-text #js {:ok true}))))
 
+(defn- repl-module [f] #js {:run #js {:eval_cg f}})
+
+(deftest repl-eval-prints-the-value
+  (.then (rc/repl-eval! (repl-module (fn [_] #js [1 "a"])) "(x)" nil)
+         (fn [r] (is (= "[1 \"a\"]" (aget r "value"))))))
+
+(deftest repl-eval-gives-the-output-and-waits-for-a-promise
+  (let [log js/console.log]
+    (.then (rc/repl-eval! (repl-module (fn [_] (js/console.log "hi" #js [2]) (js/Promise.resolve 7))) "(x)" nil)
+           (fn [r]
+             (is (= "7" (aget r "value")))
+             (is (= "hi [2]\n" (aget r "out")))
+             (is (identical? log js/console.log))))))
+
+(deftest repl-eval-gives-the-error
+  (let [log js/console.log]
+    (.then (rc/repl-eval! (repl-module (fn [_] (throw (js/Error. "boom")))) "(x)" nil)
+           (fn [r]
+             (is (= "boom" (aget r "err")))
+             (is (nil? (aget r "value")))
+             (is (identical? log js/console.log))))))
+
+(deftest repl-eval-summarizes-a-dataset
+  (let [d #js {:numRows (fn [] 3) :columnNames (fn [] #js ["geometry" "name"])}
+        text "#dataset {:rows 3 :columns [\"geometry\" \"name\"]}"]
+    (-> (rc/repl-eval! (repl-module (fn [_] d)) "(x)" nil)
+        (.then (fn [r] (is (= text (aget r "value")))))
+        (.then (fn [_] (rc/repl-eval! (repl-module (fn [_] #js {:__flow_dataset true :dataset d})) "(x)" nil)))
+        (.then (fn [r] (is (= text (aget r "value")) "the dataset of a run"))))))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)

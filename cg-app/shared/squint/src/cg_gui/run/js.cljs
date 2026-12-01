@@ -173,6 +173,41 @@
       (post #js {:type "cg/run-error" :message (or (.-message e) (str e))})
       (throw e))))
 
+(defn- repl-text [x]
+  (if (string? x) x (pr-str x)))
+
+(defn- repl-value-text
+  "The REPL text of a value. A dataset gives its size, because its rows can be
+   too many to print. The dataset of a run comes in a FlowDataset."
+  [v]
+  (let [d (if (true? (some-> v .-__flow_dataset)) (.-dataset v) v)]
+    (if (some? (some-> d .-numRows))
+      (str "#dataset {:rows " (result-count d)
+           (when (fn? (.-columnNames d)) (str " :columns " (pr-str (.columnNames d))))
+           "}")
+      (try (pr-str v) (catch :default _ (str v))))))
+
+(defn ^:async repl-eval!
+  "Evaluates the REPL text `code` with cg.run/eval-cg, as a run evaluates a
+   .cg, so it sees the defs and the aliases of the runs of the page. Gives #js
+   {:value :out}, or #js {:err :out}, and waits for a Promise value. The
+   console.log output of the eval goes to :out, and to the console too."
+  [mod code read-module]
+  (let [log js/console.log
+        out #js []]
+    (set! js/console.log
+          (fn [& xs]
+            (.push out (str (.join (.map (to-array xs) repl-text) " ") "\n"))
+            (apply log xs)))
+    (try
+      (await (ensure-arquero! mod))
+      (await (load-modules! mod code read-module))
+      (let [v (await ((lookup2 mod "run" "eval_cg") code))]
+        #js {:value (repl-value-text v) :out (.join out "")})
+      (catch :default e
+        #js {:err (or (.-message e) (str e)) :out (.join out "")})
+      (finally (set! js/console.log log)))))
+
 (defn report-shaped?
   "True when a run result looks like report data: a summarize tallies vector, a
    single tally map, a block-presence result, or a normalized report table."

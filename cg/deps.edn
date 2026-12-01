@@ -93,7 +93,7 @@
 
            ;; nREPL server: bb repl
            :nrepl {:extra-paths ["test"]
-                   :extra-deps {nrepl/nrepl {:mvn/version "1.3.1"}}
+                   :extra-deps {nrepl/nrepl {:mvn/version "1.8.0"}}
                    ;; this allows nrepl to interrupt runaway repl evals
                    :jvm-opts ["-Djdk.attach.allowAttachSelf"
                               "--enable-native-access=ALL-UNNAMED"
