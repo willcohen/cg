@@ -15,6 +15,12 @@
   "extensionDependencies": [
     "betterthantomorrow.calva"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "CG starts a JVM backend and runs the code of .cg files. Trust the folder to use CG."
+    }
+  },
   "activationEvents": [
     "workspaceContains:**/*.cg"
   ],

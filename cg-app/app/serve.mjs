@@ -83,10 +83,8 @@ async function discoverBackendUrl() {
     const port = (await readFile(join(APP, '..', '.cg-backend-port'), 'utf8')).trim();
     if (!/^\d+$/.test(port)) return null;
     const url = `http://127.0.0.1:${port}`;
-    const ctl = new AbortController();
-    const t = setTimeout(() => ctl.abort(), 400);
-    const resp = await fetch(url + '/api/health', { signal: ctl.signal });
-    clearTimeout(t);
+    // The first request to a backend that just started can take seconds.
+    const resp = await fetch(url + '/api/health', { signal: AbortSignal.timeout(3000) });
     return resp.ok ? url : null;
   } catch { return null; }
 }

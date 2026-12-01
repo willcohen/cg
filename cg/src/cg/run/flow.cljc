@@ -95,11 +95,14 @@
 
 (defn make-process
   "flow/process for `step-fn`, with the :compute-timeout-ms of its describe map
-   as opts."
+   as opts. On the JVM each call of `step-fn` gets the bindings of the caller
+   of make-process, so that an op prints to the *out* of its run."
   [step-fn]
-  ;; flow/process reads :workload from the describe map, but reads
-  ;; :compute-timeout-ms only from its opts (default 5000 ms).
-  (flow/process step-fn (select-keys (step-fn) [:compute-timeout-ms])))
+  ;; core.async flow runs each proc on an executor thread with no
+  ;; bindings. flow/process reads :workload from the describe map, but
+  ;; reads :compute-timeout-ms only from its opts (default 5000 ms).
+  (let [f #?(:clj (bound-fn* step-fn) :cljs step-fn)]
+    (flow/process f (select-keys (f) [:compute-timeout-ms]))))
 
 #?(:cljs
    (defn- chan-queued

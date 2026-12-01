@@ -91,10 +91,15 @@
    (defn create-cg-context
      "Make a new SCI context for .cg evaluation."
      []
+     ;; The print fns of the JVM write to *out*. Those of SCI write to
+     ;; sci/out, which has no value outside an nREPL eval.
      (let [ctx (sci/init {:namespaces (merge {'clojure.core {'println println
                                                              'print print
                                                              'prn prn
                                                              'pr pr
+                                                             'printf printf
+                                                             'newline newline
+                                                             'flush flush
                                                              'slurp slurp
                                                              ;; A script writes its text reports
                                                              ;; with spit: ds/write-* writes only

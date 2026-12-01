@@ -208,13 +208,13 @@
   (forward-errors! (.-post opts))
   (let [post (.-post opts)
         boot (boot! opts)
-        jobs (queue/make boot post)]
+        jobs (queue/make boot)]
     (.catch boot (fn [e] (post #js {:type "cg/map-error" :error (error-text e)})))
     (.addEventListener js/window "message"
                        (fn [^js e]
                          (let [m (.-data e)]
                            (case (when m (.-type m))
-                             "cg/run" (queue/enqueue! jobs run-cg! m true)
+                             "cg/run" (queue/enqueue! jobs run-cg! m)
                              "cg/layers" (let [ls (.-layers m)
                                                text (str (.-length ls) " layer(s) from the JVM session")]
                                            (.then boot (fn [ctx] (show-layers! ctx ls text))))

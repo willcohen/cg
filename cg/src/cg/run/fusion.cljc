@@ -76,7 +76,8 @@
 #?(:clj
    ;; One chunk per pool worker, not one task per row: fewer tasks contend less on the shared queue.
    (defn parallel-map
-     "Apply `f` to each element of `coll` on ExecutorService `exec`, results in input order. JVM only."
+     "Apply `f` to each element of `coll` on ExecutorService `exec`, with the bindings of the caller.
+      Results in input order. JVM only."
      [^java.util.concurrent.ExecutorService exec f coll]
      (let [v (vec coll)
            n (count v)]
@@ -85,9 +86,7 @@
          (let [workers (pool-size exec)
                chunk-size (max 1 (quot (+ n workers -1) workers))
                chunks (partition-all chunk-size v)
-               callables (mapv (fn [chunk]
-                                 ^java.util.concurrent.Callable
-                                 (fn [] (mapv f chunk)))
+               callables (mapv (fn [chunk] (bound-fn* (fn [] (mapv f chunk))))
                                chunks)
                futures (.invokeAll exec callables)]
            (into [] cat

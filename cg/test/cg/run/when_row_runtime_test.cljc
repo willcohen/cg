@@ -43,9 +43,6 @@
 #?(:cljs
    (defn ^:async when-row-result [body]
      (await (ds/init-arquero!))
-     ;; when-row resolves as "cg.run/when-row", and the pre-filled cljs
-     ;; registry holds cg.geo, cg.feature and cg.dataset only.
-     (run/register-namespace! "cg.run" run)
      (let [model (run/eval-cg (str "(require '[cg.macros :refer [table->]])"
                                    "(require '[cg.dataset :as ds])"
                                    body))

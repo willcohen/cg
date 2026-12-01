@@ -160,7 +160,7 @@
 
   dev:app
   {:doc "Serve the squint app shell at http://localhost:3100 (PORT env overrides)"
-   :depends [bundle:app]
+   :depends [css:build bundle:app]
    :task (shell {:dir "app"} "node" "serve.mjs")}
 
   setup

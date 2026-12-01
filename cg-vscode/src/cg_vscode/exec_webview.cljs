@@ -34,6 +34,9 @@
 (defonce ^:private !last-vars (atom nil))
 ;; A newer viewport refetch supersedes one in flight.
 (defonce ^:private !refetch-gen (atom 0))
+;; The message of a boot failure of the page. A later run ends at once with
+;; it, until the page gets ready after a reload.
+(defonce ^:private !boot-error (atom nil))
 
 (defn- resolve-dirs [^js extension-uri]
   (let [repo (path/resolve (.-fsPath extension-uri) "..")]
@@ -128,6 +131,14 @@
             (when channel
               (.appendLine channel (str "CG map (JVM) viewport refetch failed: " (.-message e))))))))))
 
+(defn- relay!
+  "`end?` closes the run."
+  [!state ^js msg end?]
+  (when-let [{:keys [uri file]} (first @!run-docs)]
+    (doseq [m (relay/canvas-messages msg file)]
+      (run-status/post! !state uri m))
+    (when end? (swap! !run-docs (fn [ds] (vec (rest ds)))))))
+
 (defn- post-js-run! [!state ^js panel ^js cg-uri text flow]
   (let [uri-str (str cg-uri)
         file (.-fsPath cg-uri)]
@@ -135,9 +146,11 @@
     (if @!ready
       (swap! !run-docs conj {:uri uri-str :file file})
       (reset! !run-docs [{:uri uri-str :file file}]))
-    (stash-and-post! panel #js {:type "cg/run" :text text :flow flow
-                                :model (get-in @!state [:editor/run-models uri-str])
-                                :file (path/basename file)})))
+    (if-let [message @!boot-error]
+      (relay! !state #js {:type "cg/run-error" :message message} true)
+      (stash-and-post! panel #js {:type "cg/run" :text text :flow flow
+                                  :model (get-in @!state [:editor/run-models uri-str])
+                                  :file (path/basename file)}))))
 
 (defn ^:async run-js! [!state ^js panel ^js document]
   (let [text (.getText document)
@@ -232,9 +245,10 @@
   (let [id (.-id msg)
         p (.-path msg)
         answer (fn [extra]
-                 (.. panel -webview
-                     (postMessage (js/Object.assign #js {:type "cg/module-text" :id id :path p}
-                                                    extra))))]
+                 (when (identical? panel @!panel)
+                   (.. panel -webview
+                       (postMessage (js/Object.assign #js {:type "cg/module-text" :id id :path p}
+                                                      extra)))))]
     (try
       (let [uri-str (:uri (first @!run-docs))
             ^js document (when uri-str
@@ -247,17 +261,18 @@
       (catch :default e
         (answer #js {:error (str "load-module " p ": " (.-message e))})))))
 
-(defn- relay!
-  "`end?` closes the run."
-  [!state ^js msg end?]
-  (when-let [{:keys [uri file]} (first @!run-docs)]
-    (doseq [m (relay/canvas-messages msg file)]
-      (run-status/post! !state uri m))
-    (when end? (swap! !run-docs (fn [ds] (vec (rest ds)))))))
+(defn- boot-failed!
+  "The page of the tab cannot get ready. The run that waits for it, and each
+   later run, ends with `message`."
+  [!state message]
+  (reset! !boot-error message)
+  (when (empty? @!run-docs) (vscode/window.showErrorMessage message))
+  (relay! !state #js {:type "cg/run-error" :message message} true))
 
 (defn- handle-message! [!state ^js panel ^js msg]
   (case (.-type msg)
     "cg/ready"            (do (reset! !ready true)
+                              (reset! !boot-error nil)
                               (post-pending! panel))
     "cg/read-module"      (answer-module-read! panel msg)
     "cg/viewport-settled" (handle-viewport-settled! panel (:runtime/output-channel @!state) (.-bbox msg))
@@ -270,9 +285,7 @@
     "cg/map-error"        (if (or @!ready (.-level msg))
                             (run-status/post! !state (:uri (first @!run-docs))
                                               (relay/page-error-output msg))
-                            (let [message (str "the CG Map tab did not start: " (.-error msg))]
-                              (when (empty? @!run-docs) (vscode/window.showErrorMessage message))
-                              (relay! !state #js {:type "cg/run-error" :message message} true)))
+                            (boot-failed! !state (str "the CG Map tab did not start: " (.-error msg))))
     nil))
 
 (defn- serve-html! [^js webview roots port {:keys [public-dir wasmts-dir grammar-dir]}]
@@ -306,7 +319,9 @@
                                           (path/join cg-dist-dir "cg-wasmts-handler.mjs")})]
     (-> server
         (.then (fn [^js srv] (serve-html! webview roots (.. srv address -port) dirs)))
-        (.catch (fn [^js e] (vscode/window.showErrorMessage (str "CG map: the page did not load: " (.-message e))))))
+        (.catch (fn [^js e]
+                  (when (identical? panel @!panel)
+                    (boot-failed! !state (str "the CG Map tab did not start: " (.-message e)))))))
     (.onDidReceiveMessage webview (fn [^js msg] (handle-message! !state panel msg)))
     (.onDidDispose panel (fn [] (.then server (fn [^js srv] (.close srv)) (fn [_] nil))
                           (dotimes [_ (count @!run-docs)]
@@ -314,7 +329,7 @@
                           (reset! !panel nil) (reset! !ready false)
                           (reset! !last-run nil) (reset! !map-session nil)
                           (reset! !jvm-port nil) (reset! !last-vars nil)
-                          (reset! !refetch-gen 0)))
+                          (reset! !refetch-gen 0) (reset! !boot-error nil)))
     panel))
 
 (defn- ensure-panel!

@@ -595,7 +595,6 @@
               procs {:parse {:proc (cg-flow/make-process
                                     (cg-flow/instrument-flow-step parse-pid parse))
                              :args {}}
-                     ;; The flow threads do not see the binding of the def.
                      :rows {:proc (cg-flow/make-process
                                    (rows-sink-step result completed parse-pid
                                                    (trace/current-def-pid)))

@@ -127,17 +127,21 @@
 
 (defn update-visual-metadata
   "Writes `positions` (node id -> [x y]) into the overlay block of `text`, or
-   appends a new block when `flow` (the parsed CgFlow) has no overlay."
+   appends a new block when `flow` (the parsed CgFlow) has no overlay. `text`
+   comes back as it is when edn/read-overlay cannot read the overlay, which
+   overlay-positions skips too."
   [text flow positions]
   (let [overlay (aget flow "overlay")]
     (if overlay
-      (let [location (aget overlay "location")
-            parsed   (edn/read-overlay (aget overlay "raw"))
-            updated  (update-overlay-positions parsed positions)
-            rendered (str (edn/render-overlay updated) "\n")]
-        (splice-overlay text
-                        (aget location "start-line")
-                        (aget location "end-line")
-                        rendered))
+      (if-let [parsed (try (edn/read-overlay (aget overlay "raw"))
+                           (catch :default _ nil))]
+        (let [location (aget overlay "location")
+              updated  (update-overlay-positions parsed positions)
+              rendered (str (edn/render-overlay updated) "\n")]
+          (splice-overlay text
+                          (aget location "start-line")
+                          (aget location "end-line")
+                          rendered))
+        text)
       (str (str/trimr text) "\n\n"
            (edn/render-overlay (update-overlay-positions {} positions)) "\n"))))

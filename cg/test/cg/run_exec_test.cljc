@@ -9,6 +9,7 @@
   #?(:clj (:require [clojure.test :refer [deftest is]]
                     [cg.run :as run]
                     [cg.model :as model]
+                    [cg.dataset :as ds]
                     [cg.geo :as geo]
                     [cg.feature :as feature]
                     [cg.test-runner :refer [after error-message]])
@@ -145,6 +146,16 @@
          #(is (re-find #"buffered.*centers" (str %))
               "the message names the models of the file")))
 
+;; A host does not call register-namespace!, and this file does not either.
+(deftest a-when-row-rung-runs-as-a-host-runs-it
+  (after (run/run-file (str "(require '[cg.dataset :as ds])\n"
+                            "(require '[cg.macros :refer [table->]])\n"
+                            "(def pts (ds/maps->dataset [{:a 1} {:a 2} {:a 3}]))\n"
+                            "(def m (table-> :pts (when-row {:has-column? :a} (ds/head 1))))"))
+         (fn [r]
+           (let [res (:result r)]
+             (is (= 1 (ds/row-count (if (sequential? res) (first res) res))))))))
+
 #?(:clj
    (deftest run-file-runs-in-the-bound-context
      (let [ctx ((requiring-resolve 'cg.dsl/create-cg-context))
@@ -157,6 +168,12 @@
        (is (some? (run/eval-cg* ctx "bound-ctx-pts")) "the defs go to the bound context")
        (is (nil? (try (run/eval-cg "bound-ctx-pts") (catch Exception _ nil)))
            "the default context does not get them"))))
+
+#?(:clj
+   (deftest the-print-fns-of-a-file-write-to-out
+     (let [ctx ((requiring-resolve 'cg.dsl/create-cg-context))]
+       (is (= (str "x1" (System/lineSeparator))
+              (with-out-str (run/eval-cg* ctx "(printf \"x%s\" 1) (newline) (flush)")))))))
 
 #?(:clj
    (deftest test-eval-and-run-model

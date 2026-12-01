@@ -5,8 +5,9 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg-vscode.commands-test
-  "Each command that package.json gives to VS Code has a handler. VS Code shows
-   such a command, and one with no handler fails with \"command not found\"."
+  "What package.json gives to VS Code. VS Code shows each command, and one
+   with no handler fails with \"command not found\". In a folder that is not
+   trusted, VS Code keeps the extension off and shows why."
   (:require [cljs.test :as t :refer [deftest is]]
             ["node:fs" :as fs]
             ["node:path" :as path]))
@@ -31,5 +32,10 @@
     (is (contains? handlers "cg.openMap") "the scan finds the handlers")
     (doseq [id (contributed)]
       (is (contains? handlers id) id))))
+
+(deftest an-untrusted-folder-keeps-the-extension-off
+  (let [u (.. (js/JSON.parse (fs/readFileSync "package.json" "utf8")) -capabilities -untrustedWorkspaces)]
+    (is (false? (.-supported u)))
+    (is (string? (.-description u)) "VS Code shows the reason")))
 
 (.then (js/Promise.resolve (t/run-tests)) #(js/process.exit (if (t/successful? %) 0 1)))

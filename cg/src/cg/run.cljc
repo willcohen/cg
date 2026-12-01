@@ -460,6 +460,10 @@
       :else
       dset)))
 
+;; Each when-row rung names cg.run/when-row, and on JS an op resolves only
+;; through the registry.
+#?(:cljs (register-namespace! "cg.run" #js {"when_row" when-row}))
+
 ;; when-row is a whole-dataset op. Without :row-shape, operation->step sends a
 ;; when-row node down the per-geometry path, which fails ("Geometry column not
 ;; found").

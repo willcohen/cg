@@ -8,6 +8,7 @@
   "Integration tests for the backend API endpoints."
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.core.async :as async]
+            [clojure.java.io :as io]
             [clojure.string]
             [cg-app.backend.api :as api]
             [cg.geo :as geo]
@@ -63,6 +64,10 @@
       (try
         (is (= ["opened"] (mapv :name (get-in r [:body :vars]))) filename)
         (finally (api/session-delete (req nil)))))))
+
+;; Without it logback logs at DEBUG.
+(deftest the-log-config-is-on-the-class-path
+  (is (some? (io/resource "logback.xml"))))
 
 (deftest health-endpoint-test
   (is (= {:status 200 :body {:status "ok"}}
@@ -178,11 +183,26 @@
         (is (= "complete" (get-in r [:body :status])) (str "body: " (:body r)))
         (is (= ["boston.cg" "boston.cg"] (run/eval-cg* (:sci-ctx (get @api/sessions sid)) "opened")))))))
 
+(def ^:private printing-op-code
+  "A model whose op prints. core.async flow runs each step on a thread of
+   its own executor."
+  (str "(require '[cg.feature :as f] '[cg.geo :as geo] '[cg.macros :refer [item->]])\n"
+       "(defn ^:op shout [^:row p] (println \"printed by an op\") p)\n"
+       "(def shouted (item-> [(f/point 0 0) (f/point 10 10)] (shout) (geo/buffer 5)))\n"))
+
+(def ^:private fused-op-code
+  "A model whose op prints in a chain of two row ops. The chain fuses into
+   one proc, which maps the rows on the workload pool."
+  (str "(require '[cg.dataset :as ds] '[cg.feature :as f] '[cg.geo :as geo] '[cg.macros :refer [table->]])\n"
+       "(defn ^:op shout [^:row p] (println \"printed by an op\") p)\n"
+       "(defn ^:op keep-row [^:row p] p)\n"
+       "(def pts (ds/->dataset {:geometry [(f/point 0 0) (f/point 10 10)]}))\n"
+       "(def shouted (table-> :pts (shout) (keep-row) (geo/buffer 5)))\n"))
+
 (deftest execution-trace-sse-stream-test
   (with-session
     (fn [sid]
-      (let [code (str "(println \"hello from the run\")\n"
-                      (slurp "app/probes/fixtures/exec-buffer.cg"))
+      (let [code (str "(println \"hello from the run\")\n" fused-op-code)
             start (api/execution-start {:headers {"x-session-id" sid} :body {:code code}})
             id (get-in start [:body :execution-id])
             trace-response (api/execution-trace {:path-params {:id id}})
@@ -197,6 +217,7 @@
           (is (re-find #"\"kind\":\"execution-ended\"" (last frames)))
           (is (re-find #"\"outcome\":\"success\"" (last frames)))
           (is (re-find #"\"kind\":\"output\"[^\n]*hello from the run" out) "the printed text of the run")
+          (is (re-find #"\"kind\":\"output\"[^\n]*printed by an op" out) "the printed text of an op")
           (is (= 2 (get-in (api/execution-result {:path-params {:id id}}) [:body :result :count]))
               "two input points -> two buffered rows"))))))
 
@@ -214,7 +235,7 @@
             id (get-in start [:body :execution-id])]
         (dotimes [i 5000]
           (trace/emit! "overflow-probe" {:i i}))
-        (poll-result id)
+        (is (= "complete" (get-in (poll-result id) [:body :status])) "a file with an overlay runs")
         (let [probe (async/chan 8)]
           (trace/tap-trace probe)
           (trace/emit! "post-overflow-probe" {})

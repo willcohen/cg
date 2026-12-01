@@ -9,6 +9,7 @@
             ["fs" :as fs]
             [clojure.string :as str]
             [cg-vscode.canvas-html :as canvas-html]
+            [cg-vscode.canvases :as canvases]
             [cg-vscode.diagnostics :as diag]
             [cg-vscode.doc :as cg-doc]
             [cg-vscode.exec-webview :as exec-webview]
@@ -161,15 +162,11 @@
 (defn- resolve-editor [!state extension-uri]
   (fn [^js document ^js panel _token]
     (let [uri-str (str (.-uri document))]
-      (swap! !state update :editor/flow-editor-uris conj uri-str)
-      (swap! !state assoc-in [:editor/panels uri-str] panel)
+      (swap! !state canvases/opened uri-str panel)
       (.onDidDispose panel
                      (fn []
                        (.add closed-panels panel)
-                       (swap! !state update :editor/flow-editor-uris disj uri-str)
-                       (swap! !state update :editor/panels dissoc uri-str)
-                       (swap! !state update :editor/overlay-ids dissoc uri-str)
-                       (swap! !state update :editor/run-models dissoc uri-str))))
+                       (swap! !state canvases/closed uri-str panel))))
 
     (set! (.. panel -webview -options)
           #js {:enableScripts true
@@ -334,7 +331,8 @@
                        (.onDidChangeActiveColorTheme vscode/window
                                                      (fn [^js color-theme]
                                                        (let [mode (canvas-html/theme-kind->mode (.-kind color-theme))]
-                                                         (doseq [[_uri-str ^js panel] (:editor/panels @!state)]
+                                                         (doseq [[_ panels] (:editor/canvases @!state)
+                                                                 ^js panel panels]
                                                            (.. panel -webview
                                                                (postMessage #js {:type "cg/theme-kind"
                                                                                  :mode mode}))))))))

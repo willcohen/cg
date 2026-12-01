@@ -190,15 +190,16 @@
   "The status bar changes only after the save, because a run reads the
    setting."
   [!state choice]
-  (try
-    (await (set-config-runtime! choice))
+  (when (try (await (set-config-runtime! choice))
+             true
+             (catch :default e
+               (vscode/window.showErrorMessage (str "CG: the runtime setting was not saved: " (.-message e)))
+               false))
     (swap! !state assoc :runtime/choice choice)
     (if (= choice "auto")
       (show-runtime! !state (await (select-runtime !state)))
       (do (swap! !state assoc :runtime/resolved choice)
-          (update-status-bar! !state)))
-    (catch :default e
-      (vscode/window.showErrorMessage (str "CG: the runtime setting was not saved: " (.-message e))))))
+          (update-status-bar! !state)))))
 
 (defn ^:async probe-runtime!
   "Gives {:choice :resolved :reachable :port}."

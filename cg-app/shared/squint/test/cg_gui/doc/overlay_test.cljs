@@ -53,8 +53,13 @@
   (is (= {"b" [3 4]} (ov/overlay-positions #js {:overlay #js {:raw "^:cgproj\n{:nodes {:a {:pos 300} :b {:pos [3 4]}}}"}}))
       "a :pos that is not a vector gives no entry"))
 
-(deftest an-overlay-the-reader-rejects-places-nothing
-  (is (= {} (ov/overlay-positions #js {:overlay #js {:raw "^:cgproj\n{:nodes {:a {:pos [1 2]}} :tags #{:x}}"}}))))
+(deftest an-overlay-the-reader-rejects-places-nothing-and-a-drag-keeps-it
+  (let [raw "^:cgproj\n{:nodes {:a {:pos [1 2]}} :tags #{:x}}"
+        text (str "(def x 1)\n\n" raw)
+        flow #js {:overlay #js {:raw raw :location #js {:start-line 3 :end-line 4}}}]
+    (is (= {} (ov/overlay-positions flow)))
+    (is (= text (ov/update-visual-metadata text flow {"a" #js [5 6]}))
+        "a drag leaves the text as it is")))
 
 (def flow
   #js {:bindings #js [#js {:name "parcels" :body-shape "function_call"}

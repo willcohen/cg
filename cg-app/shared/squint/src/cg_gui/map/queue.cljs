@@ -11,29 +11,15 @@
 
 (defn make
   "A queue whose first job waits for `boot`, a Promise of the context of a
-   job. `post` sends a message to the host."
-  [boot post]
-  {:chain (atom boot) :busy (atom 0) :post post})
-
-(defn- wait-event [state]
-  #js {:type "cg/trace-event"
-       :event #js {:kind "stage" :label "wait in the queue" :state state
-                   :ts (js/Date.now)}})
+   job."
+  [boot]
+  (atom boot))
 
 (defn enqueue!
   "Runs (f ctx m) after the jobs before it, and gives a Promise of its end. A
-   failure does not stop the queue. A run (`run?`) that must wait posts a
-   wait stage. A REPL form posts none, because no run end would close it."
-  [q f m run?]
-  (let [busy   (:busy q)
-        post   (:post q)
-        waits? (and run? (pos? @busy))
-        p      (.then @(:chain q)
-                      (fn [ctx]
-                        (when waits? (post (wait-event "done")))
-                        (.then (.catch (f ctx m) (fn [_] nil))
-                               (fn [_] (swap! busy dec) ctx))))]
-    (swap! busy inc)
-    (when waits? (post (wait-event "start")))
-    (reset! (:chain q) p)
+   failure does not stop the queue."
+  [q f m]
+  (let [p (.then @q
+                 (fn [ctx] (.then (.catch (f ctx m) (fn [_] nil)) (fn [_] ctx))))]
+    (reset! q p)
     p))

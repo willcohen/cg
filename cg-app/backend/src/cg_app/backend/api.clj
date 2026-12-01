@@ -328,7 +328,8 @@
                             (emit! (.substring buf 0 (inc i)))
                             (.delete buf 0 (inc i))
                             (recur)))))]
-    ;; Because future and pmap convey *out*, two threads can write at one time.
+    ;; Because future, pmap and the procs of a flow convey *out*, two threads
+    ;; can write at one time.
     (proxy [java.io.Writer] []
       (write
         ([x]
@@ -354,9 +355,8 @@
             (.setLength buf 0)))))))
 
 (defn- with-run-output
-  "(f) with its printed text sent as output trace events. The text that an op
-   prints in a flow goes to the backend process, because flow procs run on
-   executor threads without these bindings."
+  "(f) with its printed text sent as output trace events. The procs of a flow
+   get these bindings from cg.run.flow/make-process."
   [f]
   (with-open [err (trace-writer "err")
               out (trace-writer "out")]
@@ -531,7 +531,9 @@
 (defn data-var
   "POST /api/data/:var: the dataset of the var as GeoJSON in EPSG:4326, at
    most `limit` rows (5000 when the body has no limit). An optional `bbox` in
-   EPSG:4326 keeps the rows that intersect it."
+   EPSG:4326 keeps the rows that intersect it. A CRS with no name and no
+   EPSG code, such as a GeoJSON link crs member, does not reproject: the
+   rows go out as they are, and the bbox filters them as EPSG:4326."
   [request]
   (try
     (let [sess (get-session! request)
