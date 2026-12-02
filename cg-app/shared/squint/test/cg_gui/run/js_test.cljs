@@ -148,6 +148,34 @@
              (is (= "first" (aget r "name")))
              (is (= 1 (aget r "count")))))))
 
+(defn- projected-dataset-module
+  "A cg module whose run gives a dataset of one point in EPSG:2249. Its
+   transform_geom records each call."
+  [calls]
+  (let [ds #js {:numRows 1}]
+    #js {:metadata #js {:split_code_and_metadata (fn [text] #js {:code text})}
+         :run #js {:run_file (fn [_ _] (js/Promise.resolve #js {:result ds}))}
+         :dataset #js {:rows (fn [d _] (if (identical? d ds) #js [#js {:geometry "pt"}] #js []))
+                       :maps__GT_dataset (fn [rows] #js {:numRows (count rows) :rows rows})}
+         :feature #js {:get_crs (fn [_] "EPSG:2249")}
+         :geo #js {:transform_geom (fn [g from to]
+                                     (.push calls [g from to])
+                                     (js/Promise.resolve "pt-4326"))}}))
+
+(deftest execute-js-sends-a-projected-dataset-in-4326
+  (let [calls #js []]
+    (.then (rc/execute-js! (projected-dataset-module calls) "(x)" one-model-flow nil nil)
+           (fn [r]
+             (is (= [["pt" "EPSG:2249" "EPSG:4326"]] (mapv vec calls)))
+             (is (= "pt-4326" (aget (aget (aget (aget r "results") "rows") 0) "geometry")))))))
+
+(deftest the-run-layer-is-the-layer-of-the-model-of-the-run
+  (let [other #js {:model "other" :result #js [(sink-of "other")]}]
+    (is (nil? (rc/run-layer-var nil #js {:results 5 :name "mine" :layers #js [other]}))
+        "a run with no layer of its own names none")
+    (is (= "mine" (rc/run-layer-var nil #js {:results #js [(sink-of "mine")] :name "mine"
+                                             :layers #js [other]})))))
+
 (deftest the-pool-fits-the-device
   (is (= 1 (rc/pool-size #js {:userAgent "Mozilla/5.0 (iPhone)" :hardwareConcurrency 6})))
   (is (= 1 (rc/pool-size #js {:userAgent "Macintosh" :maxTouchPoints 5 :hardwareConcurrency 8}))

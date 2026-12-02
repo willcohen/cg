@@ -306,6 +306,42 @@
     (is (= ["cg/run-started" "cg/trace-event" "cg/trace-event" "cg/run-ended"]
            (post-types @!posts)))))
 
+(deftest ^:async execute-jvm-routes-a-scalar-result-to-the-badge
+  (stub-window!)
+  (install-mock-es!)
+  (swap! state/app-state assoc :scalar-result nil)
+  (set! (.-fetch js/globalThis)
+        (backend-fetch (atom nil) "s-1" #js {:count 1 :name "n" :results 2 :layers #js []}))
+  (let [p (ex/execute-jvm! "X" flow-fixture)
+        es (await (wait-for-es 0))]
+    ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 1}))
+    (await p)
+    (is (= "2" (some-> (:scalar-result @state/app-state) (aget "text"))))))
+
+(deftest ^:async execute-jvm-sends-the-printed-text-to-the-canvas
+  (let [!posts (stub-window!)]
+    (install-mock-es!)
+    (set! (.-fetch js/globalThis)
+          (backend-fetch (atom nil) "o-1" #js {:count 0 :name "n" :results nil :layers #js []}))
+    (let [p (ex/execute-jvm! "X" flow-fixture)
+          es (await (wait-for-es 0))]
+      ((aget es "onmessage") (frame #js {:kind "output" :stream "out" :text "hello\n"}))
+      ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 0}))
+      (await p)
+      (is (some (fn [m] (and (= "cg/run-output" (aget m "type")) (= "hello\n" (aget m "text"))))
+                @!posts)))))
+
+(deftest ^:async execute!-starts-no-second-run
+  (let [!runs (atom [])]
+    (stub-window!)
+    (reset! loader/cg-module (mock-module !runs 42))
+    (load-fixture! "js")
+    (swap! state/app-state assoc :exec {:status "running" :runtime "js"})
+    (await (ex/execute!))
+    (is (empty? @!runs))
+    (is (= "running" (:status (:exec @state/app-state))))
+    (swap! state/app-state assoc :exec nil)))
+
 ;; A scalar with no JSON text and no string text: route-result! throws.
 (deftest ^:async execute!-posts-run-error-when-route-result-throws
   (let [!posts (stub-window!)]
@@ -317,6 +353,71 @@
     (is (= "error" (:status (:exec @state/app-state))))
     (is (= "cg/run-error" (last (post-types @!posts))) "the run of the canvas ends")
     (is (= "no text" (aget (last @!posts) "message")))))
+
+(defn ^:async wait-until
+  "Polls the thunk `f` until it gives a true value. One arity only, as
+   wait-for-es."
+  [f i]
+  (if (f)
+    true
+    (if (> i 200)
+      (throw (js/Error. "wait-until: no value"))
+      (do (await (sleep 5))
+          (await (wait-until f (inc i)))))))
+
+;; The canvas must not see the end of a run before its result: the fetch of
+;; the result can fail.
+(deftest ^:async execute-jvm-ends-the-run-after-its-result
+  (let [!posts (stub-window!)
+        ok (backend-fetch (atom nil) "r-14" nil)]
+    (install-mock-es!)
+    (set! (.-fetch js/globalThis)
+          (fn [url opts]
+            (if (.endsWith (str url) "/result")
+              (js/Promise.resolve #js {:ok false :status 500
+                                       :json (fn [] (js/Promise.resolve #js {:error "gone"}))})
+              (ok url opts))))
+    (let [p (ex/execute-jvm! "X" flow-fixture)
+          es (await (wait-for-es 0))]
+      ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 1}))
+      (try (await p) (is false "should have thrown")
+           (catch :default e (is (.includes (.-message e) "HTTP 500"))))
+      (is (= ["cg/run-started" "cg/run-error"] (post-types @!posts))
+          "the failed fetch ends the run, and no run-ended comes before it"))))
+
+(deftest ^:async a-js-run-that-ends-after-a-load-leaves-the-new-file-alone
+  (let [!release (atom nil)
+        mod (mock-module (atom []) 42)]
+    (stub-window!)
+    (aset (aget mod "run") "run_file"
+          (fn [_ opts]
+            (js/Promise. (fn [res _]
+                           (reset! !release (fn [] (res #js {:model (aget opts "model") :result 42})))))))
+    (reset! loader/cg-module mod)
+    (load-fixture! "js")
+    (let [p (ex/execute!)]
+      (await (wait-until (fn [] (some? @!release)) 0))
+      (state/set-loaded-flow! "g.cg" "U" flow-fixture)
+      (@!release)
+      (await p)
+      (is (nil? (:exec @state/app-state)) "the new file shows no run")
+      (is (nil? (:scalar-result @state/app-state)) "the result of the old run does not show"))))
+
+(deftest ^:async a-jvm-run-that-ends-after-a-load-leaves-the-new-file-alone
+  (stub-window!)
+  (install-mock-es!)
+  (set! (.-fetch js/globalThis)
+        (backend-fetch (atom nil) "n-15" #js {:count 1 :name "n" :results 2 :layers #js []}))
+  (load-fixture! "jvm")
+  (swap! state/app-state assoc :backend-available true)
+  (let [p (ex/execute!)
+        es (await (wait-for-es 0))]
+    (state/set-loaded-flow! "g.cg" "U" flow-fixture)
+    ((aget es "onmessage") (frame #js {:kind "execution-ended" :outcome "success" :count 1}))
+    (await p)
+    (is (nil? (:exec @state/app-state)) "the new file shows no run")
+    (is (nil? (:scalar-result @state/app-state)) "the result of the old run does not show")
+    (swap! state/app-state assoc :backend-available false)))
 
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]

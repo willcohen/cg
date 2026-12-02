@@ -177,11 +177,17 @@
                       (catch :default e
                         (post #js {:type "cg/run-error" :message (error-text e)})
                         (throw e)))
-          layer-var (some-> (last layers) (aget "var"))
+          layer-var (run-js/run-layer-var mod r)
           n (aget r "count")]
       (post #js {:type "cg/run-ended" :outcome "success" :count n :layer layer-var})
-      (if layer-var
+      (cond
+        layer-var
         (show-layers! ctx layers (str "run layer: cgdata-" layer-var " (" n " result(s))"))
+
+        (pos? (.-length layers))
+        (show-layers! ctx layers (str "run ok (" n " result(s)), with the map layers of other models"))
+
+        :else
         (status! (str "run ok (" n " result(s)), no map layer"))))
     (catch :default e
       (status! (str "run failed: " (error-text e))))

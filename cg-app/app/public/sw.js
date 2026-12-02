@@ -5,9 +5,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 // Offline service worker for the web PWA. index.html registers it only in a
-// secure http(s) context. Same-origin GETs come from the cache first, which
-// lets an offline reload start. Cross-origin requests (the JVM backend, map
-// tiles) go to the network.
+// secure http(s) context. Same-origin GETs go to the network first, because
+// this file does not change when a deploy changes the app. The cache answers
+// only when the network fails, which lets an offline reload start.
+// Cross-origin requests (the JVM backend, map tiles) go to the network.
 const CACHE = 'cg-static-v1';
 const CORE = ['./', './index.html', './manifest.webmanifest', './icon.svg',
               './dist/cg-app.mjs', './cg-bundled-browser.mjs', './css/styles.css'];
@@ -29,9 +30,10 @@ self.addEventListener('fetch', (e) => {
   if (req.method !== 'GET') return;
   if (new URL(req.url).origin !== self.location.origin) return;
   e.respondWith(
-    caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+    fetch(req).then((res) => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(req, copy)); }
       return res;
-    }).catch(() => (req.mode === 'navigate' ? caches.match('./index.html') : Response.error()))),
+    }).catch(() => caches.match(req).then((hit) => hit
+      || (req.mode === 'navigate' ? caches.match('./index.html') : Response.error()))),
   );
 });

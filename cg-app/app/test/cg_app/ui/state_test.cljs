@@ -187,6 +187,14 @@
   (is (.includes (:error (:url-bar @st/app-state)) "404"))
   (st/hide-url-bar!))
 
+
+(deftest the-positions-of-another-file-go-at-a-load
+  (swap! st/app-state assoc :loaded-file {:name "a.cg"} :positions #js {"binding-x" #js [1 1]})
+  (st/load-positions! "a.cg" #js {"binding-x" #js [5 5]})
+  (is (= [1 1] (vec (aget (:positions @st/app-state) "binding-x"))) "a drag wins in the same file")
+  (st/load-positions! "b.cg" #js {"binding-x" #js [5 5]})
+  (is (= [5 5] (vec (aget (:positions @st/app-state) "binding-x"))) "the overlay of the next file wins"))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)

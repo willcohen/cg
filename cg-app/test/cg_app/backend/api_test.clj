@@ -43,11 +43,49 @@
     (is (= 200 (:status start)) (str "body: " (:body start)))
     (poll-result (get-in start [:body :execution-id]))))
 
+(deftest a-scalar-result-goes-to-the-client
+  (with-session
+    (fn [sid]
+      (let [r (session-execution
+               sid {:code (str "(require '[cg.dataset :as ds])\n(require '[cg.feature :as f])\n"
+                               "(require '[cg.macros :refer [table->]])\n"
+                               "(def shapes (ds/->dataset {:geometry [(f/point 0 0) (f/point 1 1)]}))\n"
+                               "(def n (table-> :shapes (ds/row-count)))")
+                    :filename "n.cg"})]
+        (is (= 2 (get-in r [:body :result :results])) (pr-str (:body r)))))))
+
+(deftest a-report-result-goes-to-the-client-as-a-table
+  (with-session
+    (fn [sid]
+      (let [r (session-execution
+               sid {:code (str "(require '[cg.dataset :as ds])\n(require '[cg.feature :as f])\n"
+                               "(require '[cg.macros :refer [table->]])\n"
+                               "(def shapes (ds/->dataset {:geometry [(f/point 0 0) (f/point 1 1)]"
+                               " :n [1 2]}))\n"
+                               "(def tally (table-> :shapes (ds/summarize {:value :n :buckets"
+                               " [{:label \"one\" :eq 1} {:label \"two\" :eq 2}]})))")
+                    :filename "t.cg"})
+            table (get-in r [:body :result :results])]
+        (is (vector? (:columns table)) (pr-str (:body r)))
+        (is (seq (:rows table)) (pr-str table))))))
+
+(deftest a-session-with-a-running-execution-does-not-expire
+  (with-session
+    (fn [sid]
+      (swap! api/executions assoc "running-x" {:id "running-x" :status :running :sid sid})
+      (try
+        (swap! api/sessions assoc-in [sid :last-access] 0)
+        ;; Each route that reads a session expires the old sessions first.
+        (with-session (fn [other] (api/session-vars {:headers {"x-session-id" other}})))
+        (is (contains? @api/sessions sid))
+        (finally (swap! api/executions dissoc "running-x"))))))
+
 (deftest session-vars-list-only-user-vars-test
   (with-session
     (fn [sid]
       (let [r (api/session-load {:headers {"x-session-id" sid}
-                                 :body {:code "(def my-model 42)" :filename "vars.cg"}})]
+                                 :body {:code "(def my-model 42)\n;; a last comment, no newline"
+                                        :filename "vars.cg"}})]
         (is (= 200 (:status r)))
         (is (= ["my-model"] (mapv :name (get-in r [:body :vars])))
             (pr-str (mapv :qualified (get-in r [:body :vars]))))))))

@@ -21,6 +21,10 @@
 
 (def flow-no-overlay #js {:overlay nil})
 
+(deftest edn-reads-a-map-of-30000-entries
+  (let [text (str "{" (.join (vec (map (fn [i] (str ":k" i " " i)) (range 30000))) " ") "}")]
+    (is (= 30000 (count (first (edn/read-value text 0)))))))
+
 (deftest edn-overlay-round-trip
   (let [parsed (edn/read-overlay "^:cgproj\n{:nodes {:buffer-1 {:pos [400 250]}}}")
         nodes (edn/kget parsed "nodes")]

@@ -29,4 +29,5 @@ const appTests = compileTree('.');
 // import. The browser probes test them.
 const sharedTests = compileTree(join('..', 'shared', 'squint'), (f) => !f.startsWith('cg_gui/canvas/'));
 
-runEach([...appTests, ...sharedTests]);
+// sw_check.mjs is plain JS, with no squint to compile.
+runEach([...appTests, ...sharedTests, join('test', 'sw_check.mjs')]);

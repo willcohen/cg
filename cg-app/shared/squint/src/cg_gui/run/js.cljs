@@ -125,6 +125,34 @@
       (set-reader read-module)
       (await (load-deps code)))))
 
+(declare result-shape)
+
+(defn- crs-4326?
+  "True for the names of EPSG:4326 that a dataset carries."
+  [crs]
+  (contains? #{"EPSG:4326" "OGC:CRS84" "CRS84"} crs))
+
+(defn ^:async dataset-in-4326
+  "`ds` with each geometry in EPSG:4326, as the JVM backend sends a plain
+   dataset. A dataset whose geometries have no CRS, or EPSG:4326, comes back as
+   it is."
+  [mod ds]
+  (let [rows-of (lookup2 mod "dataset" "rows")
+        get-crs (lookup2 mod "feature" "get_crs")
+        transform (lookup2 mod "geo" "transform_geom")
+        maps->ds (lookup2 mod "dataset" "maps__GT_dataset")
+        rows (vec (rows-of ds "as-maps"))
+        crs (some (fn [r] (some-> (aget r "geometry") get-crs)) rows)]
+    (if (or (nil? crs) (crs-4326? crs))
+      ds
+      (maps->ds (await (js/Promise.all
+                        (mapv (fn [r]
+                                (if-let [g (aget r "geometry")]
+                                  (.then (transform g crs "EPSG:4326")
+                                         (fn [g2] (assoc r "geometry" g2)))
+                                  r))
+                              rows)))))))
+
 (defn ^:async execute-js!
   "Runs `model-name`, or the last threading-macro binding of `flow`, through
    cg.run/run-file. Returns #js {:count :results :name :layers}."
@@ -149,7 +177,11 @@
         (let [opts #js {:model mname :map-layers true}
               _ (when file-name (aset opts "file" file-name))
               out (await (run-file code opts))
-              results (aget out "result")]
+              raw (aget out "result")
+              ;; The map draws EPSG:4326, and a plain dataset can be in another CRS.
+              results (if (= "dataset" (result-shape raw))
+                        (await (dataset-in-4326 mod raw))
+                        raw)]
           #js {:count (result-count results) :results results :name mname
                :layers (aget out "layers")})
         (finally
@@ -318,6 +350,13 @@
           (layer-entry vname
                        (try (js/JSON.parse (to-geojson ds)) (catch :default _ nil))
                        nil))))))
+
+(defn run-layer-var
+  "The var of the layer of the model of the run, or nil. run-result->layers
+   puts the layers of the other map-layer models first, so its last layer can
+   be one of theirs."
+  [mod r]
+  (some-> (run-result->layer mod r) (aget "var")))
 
 (defn run-result->layers
   "The layers of a run: the layer of each other map-layer model of the file in

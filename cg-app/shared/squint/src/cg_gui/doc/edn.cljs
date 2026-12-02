@@ -72,7 +72,9 @@
   (let [[items next-i] (read-coll s i "}")]
     (when (odd? (count items))
       (throw (js/Error. "edn: map literal with odd number of forms")))
-    [(apply hash-map items) next-i]))
+    ;; Not apply hash-map: apply spreads the items on the JS stack, which
+    ;; holds about 20,000 pairs.
+    [(reduce (fn [m [k v]] (assoc! m k v)) {} (partition 2 items)) next-i]))
 
 (def ^:private number-re #"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 

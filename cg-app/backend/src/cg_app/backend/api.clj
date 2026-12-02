@@ -24,6 +24,7 @@
             [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [clojure.walk :as walk]
             [ring.core.protocols :as protocols]))
 
 (set! *warn-on-reflection* true)
@@ -152,13 +153,23 @@
     (.close socket)
     (run! #(.close ^java.net.Socket %) @clients)))
 
+(declare executions)
+
+(defn- running-sids
+  "The ids of the sessions that have a running execution. A run updates no
+   :last-access, and a run can take longer than the session TTL."
+  []
+  (into #{} (keep (fn [e] (when (= :running (:status e)) (:sid e)))) (vals @executions)))
+
 (defn- expire-sessions!
   []
   (let [cutoff (- (now-ms) session-ttl-ms)
+        running (running-sids)
         [old new] (swap-vals! sessions
                               (fn [m]
-                                (into {} (filter (fn [[_ s]] (or (repl-connected? s)
-                                                                 (> (:last-access s) cutoff)))
+                                (into {} (filter (fn [[sid s]] (or (repl-connected? s)
+                                                                   (contains? running sid)
+                                                                   (> (:last-access s) cutoff)))
                                                  m))))]
     (run! stop-repl! (vals (apply dissoc old (keys new))))))
 
@@ -299,14 +310,46 @@
       (sink? r) r
       (and (vector? r) (= 1 (count r)) (sink? (first r))) (first r))))
 
+(defn- report-shaped?
+  "True for the report shapes of cg-gui.run.js/report-shaped?: summarize
+   tallies, one tally map, a block-presence result, or a report table."
+  [r]
+  (boolean
+   (or (and (map? r) (or (:cells r)
+                         (and (:counts r) (:rows r))
+                         (and (:columns r) (:rows r))))
+       (and (sequential? r) (map? (first r)) (:cells (first r))))))
+
+(defn- without-geometry
+  "`x` with each map entry whose value is a geometry dropped, at any depth,
+   because a report must not depend on a geometry."
+  [x]
+  (walk/postwalk (fn [v]
+                   (if (map? v)
+                     (into (empty v) (remove (fn [[_ e]] (feature/is-geometry? e))) v)
+                     v))
+                 x))
+
+(defn- report-wire
+  "A report-shaped result as {:title :columns :rows}, which the hosts draw
+   with no cg module."
+  [r]
+  (if (and (map? r) (:columns r) (:rows r))
+    r
+    (ds/report-table r nil)))
+
 (defn- wire-result
-  "A run result as JSON data for the map. A map-layer result stays as it is.
-   A dataset becomes a plain map-layer in EPSG:4326. Any other result gives
-   nil, because it can hold a JTS geometry, and JSON cannot."
+  "A run result as JSON data for the hosts. A map-layer result stays as it
+   is. A dataset becomes a plain map-layer in EPSG:4326. A report becomes a
+   report-table, {:title :columns :rows}. A number, a string or a boolean stays
+   as it is, as the JS run gives it. Any other result gives nil, because it can
+   hold a JTS geometry, and JSON cannot."
   [model r]
   (cond
     (layer-sink r) r
     (ds/dataset? r) (ds/map-layer (dataset-in-4326 r (dataset-crs-str r)) {:name model})
+    (report-shaped? r) (report-wire (without-geometry r))
+    (or (number? r) (string? r) (boolean? r)) r
     :else nil))
 
 (defn- kept-value
@@ -368,8 +411,10 @@
 (defn- finish-execution!
   "The sleep before the untap lets in-flight events arrive."
   [id updates sentinel]
-  (let [{:keys [chan]} (get @executions id)]
+  (let [{:keys [chan sid]} (get @executions id)]
     (swap! executions update id merge updates {:ended-at (now-ms)})
+    ;; The TTL of the session starts again when its run ends.
+    (when sid (touch-session! sid))
     (Thread/sleep 100)
     (trace/untap-trace chan)
     (async/put! chan (merge {:kind "execution-ended" :execution-id id} sentinel))
@@ -460,7 +505,7 @@
           ;; blocks the global trace stream for the whole process. A dropped
           ;; event shows as a gap in :seq.
           ch (async/chan (async/sliding-buffer 4096))
-          entry {:id id :chan ch :status :running}
+          entry {:id id :chan ch :status :running :sid sid}
           [_ new] (swap-vals! executions
                               (fn [m] (if (live-execution m) m (assoc m id entry))))]
       (if-not (contains? new id)
@@ -646,7 +691,7 @@
           ;; then tell, through cg.run/session-file, whether it is the opened
           ;; file or a load-module dependency.
           _ (binding [run/*session-file* (last (str/split label #"[/\\]"))]
-              (run/eval-cg* ctx (str "(do " code ")")))
+              (run/eval-cg* ctx (str "(do " code "\n)")))
           vars (user-vars ctx)]
       (log/info "Loaded" label "- found" (count vars) "user vars")
       {:status 200

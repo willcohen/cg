@@ -67,6 +67,7 @@ cg-app/app/dist-static/
 cg-app/app/src/**/*.mjs
 cg-app/app/src/**/*.jsx
 cg-app/app/test/**/*.mjs
+!cg-app/app/test/sw_check.mjs
 cg-app/app/test/**/*.jsx
 cg-app/shared/squint/js/
 cg-app/shared/squint/src/**/*.mjs

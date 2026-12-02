@@ -35,6 +35,8 @@
     (useEffect
      (fn []
        (when (and open (nil? crs-list) (not loading?))
+         ;; A retry must not keep showing the error of the load before it.
+         (set-error nil)
          (set-loading true)
          (-> (projection/get-crs-list)
              (.then (fn [list]

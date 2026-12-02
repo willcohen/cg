@@ -77,14 +77,17 @@
                (when-let [evt (try (js/JSON.parse (.-data e)) (catch :default _ nil))]
                  (if (= "execution-ended" (aget evt "kind"))
                    (if (= "success" (aget evt "outcome"))
-                     (do (bus-post! #js {:type "cg/run-ended"
-                                         :outcome "success"
-                                         :count (aget evt "count")})
-                         (finish! resolve #js {:count (aget evt "count")}))
+                     ;; execute-jvm! ends the run of the canvas after the
+                     ;; result, because the fetch of the result can fail.
+                     (finish! resolve #js {:count (aget evt "count")})
                      (let [msg (or (aget evt "message") "execution failed")]
                        (bus-post! #js {:type "cg/run-error" :message msg})
                        (finish! reject (js/Error. msg))))
-                   (bus-post! #js {:type "cg/trace-event" :event evt})))))
+                   (do (when (= "output" (aget evt "kind"))
+                         ;; The canvas console shows the text of a cg/run-output.
+                         (bus-post! #js {:type "cg/run-output" :stream (aget evt "stream")
+                                         :text (aget evt "text")}))
+                       (bus-post! #js {:type "cg/trace-event" :event evt}))))))
        (set! (.-onerror es)
              (fn [_]
                ;; Only a break in the middle of a run arrives here: the
@@ -108,9 +111,10 @@
 (defn ^:async execute-jvm!
   "Runs the flow on the JVM in the session of the app, which keeps its
    datasets. Streams the trace to the canvas and adds the layers of the result
-   to the map. Returns the result, or throws on a 409, a backend error or a
-   stream error."
-  [text flow model-name file-name]
+   to the map, unless `current?` is given and gives false. Returns the result,
+   or throws on a 409, a backend error, a stream error or a failed fetch of
+   the result."
+  [text flow model-name file-name current?]
   (let [mname (or model-name (run-js/model-binding-name flow))
         req #js {:code text :filename file-name
                  :opts (when mname #js {:model mname})}
@@ -119,10 +123,16 @@
       (throw (js/Error. e)))
     (let [id (:id started)]
       (bus-post! #js {:type "cg/run-started" :execution-id id})
-      (await (stream-trace! id))
-      (let [r (await (jvm/execution-result session/send id))]
-        (add-map-layer! nil r)
-        r))))
+      (let [ended (await (stream-trace! id))]
+        (try
+          (let [r (await (jvm/execution-result session/send id))]
+            (when (or (nil? current?) (current?))
+              (route-result! nil r))
+            (bus-post! #js {:type "cg/run-ended" :outcome "success" :count (aget ended "count")})
+            r)
+          (catch :default e
+            (bus-post! #js {:type "cg/run-error" :message (or (.-message e) (str e))})
+            (throw e)))))))
 
 (defn ^:async execute!
   "Runs the loaded flow on the backend that lane/execute-route picks. A jvm
@@ -132,6 +142,10 @@
         text (:text (:loaded-file st))
         flow (:flow st)]
     (cond
+      ;; A second run would mix its results with those of the first.
+      (= "running" (:status (:exec st)))
+      nil
+
       (not (and text flow))
       (set-exec! {:status "error" :runtime nil :message "no .cg file loaded"})
 
@@ -143,12 +157,16 @@
                                     (boolean (:backend-available st)))]
         (if (:refused route)
           (set-exec! {:status "refused" :runtime "jvm" :message (:reason route)})
-          (let [lane (:runtime route)]
+          (let [lane (:runtime route)
+                load-n (:load-n st)
+                ;; A file load during the run clears the output and the status,
+                ;; and the result of this run must not come back.
+                current? (fn [] (= load-n (:load-n @state/app-state)))]
             (set-exec! {:status "running" :runtime lane :message nil})
             (state/clear-run-results!)
             (try
               (let [r (if (= "jvm" lane)
-                        (await (execute-jvm! text flow (:run-model st) (:name (:loaded-file st))))
+                        (await (execute-jvm! text flow (:run-model st) (:name (:loaded-file st)) current?))
                         (let [mod (await (loader/load-cg-module!))
                               r (await (run-js/run-js! mod text flow
                                                        {:post bus-post!
@@ -159,7 +177,7 @@
                           ;; run-js! posts the end of its own failure. A failure of route-result!
                           ;; posts its end here.
                           (try
-                            (route-result! mod r)
+                            (when (current?) (route-result! mod r))
                             (catch :default e
                               (bus-post! #js {:type "cg/run-error"
                                               :message (or (.-message e) (str e))})
@@ -167,8 +185,10 @@
                           (bus-post! #js {:type "cg/run-ended" :outcome "success"
                                           :count (aget r "count")})
                           r))]
-                (set-exec! {:status "ok" :runtime lane :count (aget r "count")
-                            :message (str (aget r "count") " result(s)")}))
+                (when (current?)
+                  (set-exec! {:status "ok" :runtime lane :count (aget r "count")
+                              :message (str (aget r "count") " result(s)")})))
               (catch :default e
-                (set-exec! {:status "error" :runtime lane
-                            :message (or (.-message e) (str e))})))))))))
+                (when (current?)
+                  (set-exec! {:status "error" :runtime lane
+                              :message (or (.-message e) (str e))}))))))))))

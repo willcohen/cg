@@ -48,6 +48,11 @@
       (middleware/wrap-cors)
       (middleware/wrap-logging)))
 
+(defn bound-port
+  "The port that the OS assigned, read after the bind."
+  [^org.eclipse.jetty.server.Server s]
+  (.getLocalPort ^org.eclipse.jetty.server.NetworkConnector (first (.getConnectors s))))
+
 (defn start-server!
   "Starts the Jetty server. The defaults are loopback only (127.0.0.1) and a
   port that the OS assigns (0). Pass :host or :port to override."
@@ -58,13 +63,8 @@
                               :host host
                               :join? false})]
       (reset! server s)
-      (log/info "Backend server started on" host "port" port)
+      (log/info "Backend server started on" host "port" (bound-port s))
       s)))
-
-(defn bound-port
-  "The port that the OS assigned, read after the bind."
-  [^org.eclipse.jetty.server.Server s]
-  (.getLocalPort ^org.eclipse.jetty.server.NetworkConnector (first (.getConnectors s))))
 
 (defn write-port-file!
   "Writes the bound port to `path` as the only content, for the native

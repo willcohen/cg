@@ -178,12 +178,17 @@
     (aset nxt node-id pos)
     (swap! app-state assoc :positions nxt)))
 
-(defn merge-positions!
-  "Adds many positions (from a file overlay). Existing keys win, because a
-   drag in this session outranks the overlay."
-  [table]
-  (let [nxt (js/Object.assign #js {} table (:positions @app-state))]
-    (swap! app-state assoc :positions nxt)))
+(defn load-positions!
+  "Puts the overlay positions `table` of the file `filename`. A drag of this
+   session wins over the overlay of the same file. The positions of another
+   file go, because node ids such as binding-x repeat across files."
+  [filename table]
+  (swap! app-state
+         (fn [st]
+           (assoc st :positions
+                  (if (= filename (:name (:loaded-file st)))
+                    (js/Object.assign #js {} table (:positions st))
+                    (js/Object.assign #js {} table))))))
 
 (defn panels [] (:panels @app-state))
 

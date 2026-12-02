@@ -133,7 +133,7 @@
                                                    :opaque-blocks true}))
           flow (await (extract/follow-loaded-modules! flow0 {:grammar-wasm (grammar-wasm-url)}))
           diags (or (aget flow "diagnostics") #js [])]
-      (state/merge-positions! (overlay/overlay-positions flow0))
+      (state/load-positions! filename (overlay/overlay-positions flow0))
       (state/set-loaded-flow! filename text flow)
       (status/reset-run!)
       (when (pos? (.-length diags))

@@ -15,12 +15,14 @@
 
 (deftest ephemeral-loopback-port
   (testing "start-server! binds 127.0.0.1 on an OS-assigned port and reports it"
-    (let [s (server/start-server! :port 0 :host "127.0.0.1")
+    (let [s (server/start-server!)
           p (server/bound-port s)
           f (java.io.File/createTempFile "cg-port" ".txt")]
       (try
         (is (pos? p))
         (is (not= 3000 p) "must be ephemeral, not the old default")
+        (is (= "127.0.0.1"
+               (.getHost ^org.eclipse.jetty.server.ServerConnector (first (.getConnectors ^org.eclipse.jetty.server.Server s)))))
         (server/write-port-file! (.getPath f) p)
         (is (= (str p) (str/trim (slurp f))))
         (finally (server/stop-server!) (.delete f))))))
