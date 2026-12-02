@@ -166,8 +166,10 @@
 
 (deftest the-tab-escapes-text
   (let [run (rs/run-reducer (rs/run-reducer rs/idle-run #js {:type "cg/run-started"} 0)
-                            #js {:type "cg/run-error" :message "<script>x</script>"} 10)]
-    (is (not (.includes (status-html/body-html run 20) "<script>")))))
+                            #js {:type "cg/run-error" :message "<script>x</script>"} 10)
+        html (status-html/body-html run 20)]
+    (is (not (.includes html "<script>")))
+    (is (.includes html "&lt;script&gt;x&lt;/script&gt;") "the message shows, escaped")))
 
 (deftest an-idle-tab-says-that-nothing-runs
   (is (.includes (status-html/body-html rs/idle-run 0) "Nothing runs")))

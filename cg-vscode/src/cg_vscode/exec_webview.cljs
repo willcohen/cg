@@ -183,7 +183,7 @@
   (let [layers (run-js/run-result->layers nil res)
         n (aget res "count")]
     (doseq [m (relay/canvas-messages #js {:type "cg/run-ended" :outcome "success" :count n
-                                          :layer (some-> (last layers) (aget "var"))
+                                          :layer (run-js/run-layer-var nil res)
                                           :runtime "JVM"}
                                      file)]
       (post m))

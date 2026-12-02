@@ -10,6 +10,7 @@
             [clojure.string :as str]
             [cg-vscode.canvas-html :as canvas-html]
             [cg-vscode.canvases :as canvases]
+            [cg-vscode.debounce :as debounce]
             [cg-vscode.diagnostics :as diag]
             [cg-vscode.doc :as cg-doc]
             [cg-vscode.exec-webview :as exec-webview]
@@ -78,9 +79,13 @@
     (post-run-model! !state panel uri-str cg-flow)))
 
 (defn- extract-and-fan-out!
-  "A second check clears the unresolved marks on module ops."
-  ([!state document] (extract-and-fan-out! !state nil document))
-  ([!state ^js panel ^js document]
+  "Parses `document` one time, sets its diagnostics, and posts the flow to each
+   canvas of `panels`, by default each canvas of the document. A second check
+   clears the unresolved marks on module ops."
+  ([!state ^js document]
+   (extract-and-fan-out! !state (get-in @!state [:editor/canvases (str (.-uri document))])
+                         document))
+  ([!state panels ^js document]
    (let [text (.getText document)
          ^js coll (:editor/diagnostic-collection @!state)
          uri (.-uri document)
@@ -108,7 +113,7 @@
          (.then (fn [flow]
                   (when coll
                     (diag/set-diagnostics! coll uri flow))
-                  (when panel
+                  (doseq [^js panel panels]
                     (post-flow-to-panel! !state panel (str uri) flow))))
          (.catch (fn [err]
                    (when channel
@@ -175,105 +180,87 @@
 
     (set! (.. panel -webview -html) (webview-html (. panel -webview) extension-uri))
 
-    (let [!debounce (atom nil)]
-      (.onDidReceiveMessage (. panel -webview)
-                            (fn [^js msg]
-                              (condp = (.-type msg)
-                                "cg/ready"
-                                ;; The mount can come after the first cg/flow:
-                                ;; post the flow again.
-                                (extract-and-fan-out! !state panel document)
+    (.onDidReceiveMessage (. panel -webview)
+                          (fn [^js msg]
+                            (condp = (.-type msg)
+                              "cg/ready"
+                              ;; The mount can come after the first cg/flow:
+                              ;; post the flow again.
+                              (extract-and-fan-out! !state [panel] document)
 
-                                "cg/edit"
-                                (let [edit-type (.-editType msg)]
-                                  (condp = edit-type
-                                    "DragNode"
-                                    (let [payload (.-payload msg)
-                                          node-id (.-nodeId payload)
-                                          pos [(.. payload -position -x) (.. payload -position -y)]
-                                          ids (get-in @!state [:editor/overlay-ids (str (.-uri document))])]
-                                      ;; The canvas lays out a thread frame, a
-                                      ;; parameter chip and a block itself: a
-                                      ;; position of one in the file has no
-                                      ;; reader, and the write makes the canvas
-                                      ;; move the card back.
-                                      (when (and ids (contains? ids node-id))
-                                        (apply-position-edit! document {node-id pos})))
-                                    "SetLiteral"
-                                    ;; The box shows the file value again only on
-                                    ;; a new cg/flow, and a refused edit changes
-                                    ;; no text that would send one.
-                                    (when-not (apply-literal-edit! document (.-payload msg))
-                                      (extract-and-fan-out! !state panel document))
-                                    nil))
-                                "cg/run"
-                                (exec-webview/run-document! !state document)
+                              "cg/edit"
+                              (let [edit-type (.-editType msg)]
+                                (condp = edit-type
+                                  "DragNode"
+                                  (let [payload (.-payload msg)
+                                        node-id (.-nodeId payload)
+                                        pos [(.. payload -position -x) (.. payload -position -y)]
+                                        ids (get-in @!state [:editor/overlay-ids (str (.-uri document))])]
+                                    ;; The canvas lays out a thread frame, a
+                                    ;; parameter chip and a block itself: a
+                                    ;; position of one in the file has no
+                                    ;; reader, and the write makes the canvas
+                                    ;; move the card back.
+                                    (when (and ids (contains? ids node-id))
+                                      (apply-position-edit! document {node-id pos})))
+                                  "SetLiteral"
+                                  ;; The box shows the file value again only on
+                                  ;; a new cg/flow, and a refused edit changes
+                                  ;; no text that would send one.
+                                  (when-not (apply-literal-edit! document (.-payload msg))
+                                    (extract-and-fan-out! !state [panel] document))
+                                  nil))
+                              "cg/run"
+                              (exec-webview/run-document! !state document)
 
-                                "cg/select-model"
-                                (let [model (.-model msg)]
-                                  (swap! !state assoc-in [:editor/run-models (str (.-uri document))] model)
-                                  (.. panel -webview
-                                      (postMessage #js {:type "cg/run-model" :model model})))
+                              "cg/select-model"
+                              (let [model (.-model msg)]
+                                (swap! !state assoc-in [:editor/run-models (str (.-uri document))] model)
+                                (.. panel -webview
+                                    (postMessage #js {:type "cg/run-model" :model model})))
 
-                                "cg/open-defop"
-                                ;; Reuse a visible editor of the target. Else
-                                ;; each click opens a new pane, because Beside
-                                ;; is relative to the active editor, the canvas.
-                                (when-let [^js loc (.-location msg)]
-                                  (let [sl (.-startLine loc)
-                                        sc (.-startColumn loc)
-                                        el (.-endLine loc)
-                                        ec (.-endColumn loc)
-                                        r (vscode/Range.
-                                           (vscode/Position. (dec sl) (dec sc))
-                                           (vscode/Position. (dec el) (dec ec)))
-                                        path (.-path msg)
-                                        target-uri (if (and (string? path) (not= "" path))
-                                                     (vscode/Uri.file path)
-                                                     (.-uri document))
-                                        target-uri-str (str target-uri)
-                                        existing-editor
-                                        (some (fn [^js ed]
-                                                (when (= target-uri-str
-                                                         (str (.. ed -document -uri)))
-                                                  ed))
-                                              (or vscode/window.visibleTextEditors
-                                                  #js []))
-                                        reuse-column (some-> existing-editor .-viewColumn)
-                                        opts #js {:selection r
-                                                  :preserveFocus false
-                                                  :viewColumn (or reuse-column
-                                                                  vscode/ViewColumn.Beside)}
-                                        open-doc-promise
-                                        (if (and (string? path) (not= "" path))
-                                          (vscode/workspace.openTextDocument target-uri)
-                                          (js/Promise.resolve document))]
-                                    (-> open-doc-promise
-                                        (.then (fn [^js doc]
-                                                 (vscode/window.showTextDocument doc opts))
-                                               (fn [_] nil))
-                                        (.then (fn [_] nil) (fn [_] nil)))))
+                              "cg/open-defop"
+                              ;; Reuse a visible editor of the target. Else
+                              ;; each click opens a new pane, because Beside
+                              ;; is relative to the active editor, the canvas.
+                              (when-let [^js loc (.-location msg)]
+                                (let [sl (.-startLine loc)
+                                      sc (.-startColumn loc)
+                                      el (.-endLine loc)
+                                      ec (.-endColumn loc)
+                                      r (vscode/Range.
+                                         (vscode/Position. (dec sl) (dec sc))
+                                         (vscode/Position. (dec el) (dec ec)))
+                                      path (.-path msg)
+                                      target-uri (if (and (string? path) (not= "" path))
+                                                   (vscode/Uri.file path)
+                                                   (.-uri document))
+                                      target-uri-str (str target-uri)
+                                      existing-editor
+                                      (some (fn [^js ed]
+                                              (when (= target-uri-str
+                                                       (str (.. ed -document -uri)))
+                                                ed))
+                                            (or vscode/window.visibleTextEditors
+                                                #js []))
+                                      reuse-column (some-> existing-editor .-viewColumn)
+                                      opts #js {:selection r
+                                                :preserveFocus false
+                                                :viewColumn (or reuse-column
+                                                                vscode/ViewColumn.Beside)}
+                                      open-doc-promise
+                                      (if (and (string? path) (not= "" path))
+                                        (vscode/workspace.openTextDocument target-uri)
+                                        (js/Promise.resolve document))]
+                                  (-> open-doc-promise
+                                      (.then (fn [^js doc]
+                                               (vscode/window.showTextDocument doc opts))
+                                             (fn [_] nil))
+                                      (.then (fn [_] nil) (fn [_] nil)))))
 
-                                nil)))
-      (let [^js listener
-            (.onDidChangeTextDocument vscode/workspace
-                                      (fn [^js event]
-                                        (when (= (str (.. event -document -uri)) (str (.-uri document)))
-                                          (when-let [existing @!debounce]
-                                            (js/clearTimeout existing))
-                                          (reset! !debounce
-                                                  (js/setTimeout
-                                                   (fn [] (extract-and-fan-out! !state panel document))
-                                                   debounce-ms)))))]
-        (swap! !state update :extension/disposables conj listener)
-        (.onDidDispose panel
-                       (fn []
-                         (.dispose listener)
-                         (swap! !state update :extension/disposables
-                                (fn [ds] (filterv #(not (identical? listener %)) ds))))))
-
-      (extract-and-fan-out! !state panel document)
-      (ensure-text-editor! panel document))))
+                              nil)))
+    (extract-and-fan-out! !state [panel] document)
+    (ensure-text-editor! panel document)))
 
 (defn- register-custom-editor! [!state extension-uri]
   (lc/push-disposable! !state
@@ -286,6 +273,17 @@
   "Sets and clears the diagnostics of each .cg document, also when the custom
    flow editor is not open."
   [!state]
+  ;; One listener for each document, with or without a canvas, so that an edit
+  ;; parses one time and each canvas of the document gets the flow.
+  (let [debounced (debounce/keyed debounce-ms)]
+    (lc/push-disposable! !state
+                         (.onDidChangeTextDocument
+                          vscode/workspace
+                          (fn [^js event]
+                            (let [^js doc (.-document event)]
+                              (when (cg-doc/cg-uri? (.-uri doc))
+                                (debounced (str (.-uri doc))
+                                           (fn [] (extract-and-fan-out! !state doc)))))))))
   (lc/push-disposable! !state
                        (.onDidOpenTextDocument vscode/workspace
                                                (fn [^js doc]

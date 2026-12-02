@@ -6,6 +6,7 @@
 
 (ns cg-vscode.runtime
   (:require ["vscode" :as vscode]
+            [cg-vscode.backend-wait :as backend-wait]
             [cg-vscode.dev-shell :as dev-shell]
             [cg-vscode.extension.lifecycle :as lc]
             [cg-vscode.runtime.jvm-client :as jvm-client]
@@ -76,8 +77,13 @@
                                           ["clj" "-M:backend" "--port-file" (backend-port-file !state)])
         ;; detached gives a process group to kill. win32 has none.
         ^js proc (.spawn cp prog args #js {:cwd (.join path repo "cg-app") :detached (not win32?)
-                                           :windowsHide true :stdio "ignore"})]
+                                           :windowsHide true
+                                           ;; stderr goes to the CG channel, because
+                                           ;; a failed start names its cause there.
+                                           :stdio #js ["ignore" "ignore" "pipe"]})]
     (reset! !backend-proc proc)
+    (when channel
+      (.on (.-stderr proc) "data" (fn [chunk] (.append channel (str chunk)))))
     (.on proc "error" (fn [^js e]
                         (when channel (.appendLine channel (str "CG: backend spawn failed — " (.-message e))))
                         (reset! !backend-proc nil)))
@@ -101,16 +107,16 @@
            (try (.kill proc "SIGTERM") (catch :default _ nil))))
     (reset! !backend-proc nil)))
 
-(defn ^:async wait-for-reachable
-  "Polls until the backend is reachable or `deadline` (epoch ms) passes.
-   Returns a boolean."
+(defn- wait-for-reachable
+  "Gives a Promise of true when the backend that the extension started is
+   reachable before `deadline` (epoch ms) and before its process ends."
   [!state deadline]
-  (if (await (check-jvm-reachable (read-backend-port !state)))
-    true
-    (if (> (js/Date.now) deadline)
-      false
-      (do (await (sleep 1500))
-          (await (wait-for-reachable !state deadline))))))
+  (backend-wait/wait-for-reachable
+   {:reachable? (fn [] (check-jvm-reachable (read-backend-port !state)))
+    :alive? (fn [] (some? @!backend-proc))
+    :now js/Date.now
+    :pause (fn [] (sleep 1500))
+    :deadline deadline}))
 
 (defn ^:async ensure-backend!
   "Gives {:reachable :port}, with no error on a failure. `on-stage`, when not
