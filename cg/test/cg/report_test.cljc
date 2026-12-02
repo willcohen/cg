@@ -112,6 +112,14 @@
     (is (= :threw (try (ds/quantile xs 1.5) :no
                        (catch #?(:clj Exception :cljs :default) _ :threw))))))
 
+(deftest markdown-table-gives-a-row-for-each-row
+  (is (= (str "| scope | total | 1 |\n"
+              "| --- | --- | --- |\n"
+              "| ALL | 3 | 2 (67%) |\n"
+              "| a\\|b | c d |  |")
+         (ds/markdown-table {:columns ["scope" "total" "1"]
+                             :rows    [["ALL" "3" "2 (67%)"] ["a|b" "c\nd" nil]]}))))
+
 (deftest thousands-puts-a-comma-between-each-group-of-three-digits
   (is (= ["0" "999" "1,000" "39,472" "1,234,567" "-1,234" "-999" "1,000"]
          (mapv ds/thousands [0 999 1000.4 39472 1234567 -1234 -999.4 999.5]))))

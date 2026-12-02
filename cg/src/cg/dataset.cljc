@@ -2479,6 +2479,20 @@
              :else (summarize-table result))]
      (assoc t :title (or (:title opts) "report")))))
 
+(defn markdown-table
+  "The text of `table`, a result of report-table ({:columns :rows}), as a
+   Markdown table: a row of the column names, a row of ---, and a row for
+   each row. A | in a cell becomes \\| and a line break becomes a space, so
+   that each row stays one line."
+  [{:keys [columns rows]}]
+  (let [cell (fn [v]
+               (let [s (str v)]
+                 #?(:clj  (-> s (cstr/replace "|" "\\|") (cstr/replace #"\r?\n" " "))
+                    :cljs (-> s (.replaceAll "|" "\\|") (.replace (js/RegExp. "\\r?\\n" "g") " ")))))
+        line (fn [cs] (str "| " (apply str (interpose " | " (map cell cs))) " |"))]
+    (apply str (interpose "\n" (clojure.core/concat [(line columns) (line (map (fn [_] "---") columns))]
+                                                    (map line rows))))))
+
 (defn thousands
   "The integer nearest the number `n` as text, with a comma between each
    group of three digits: 1234567.4 gives \"1,234,567\" and -1234 gives
