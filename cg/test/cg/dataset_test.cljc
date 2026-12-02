@@ -414,12 +414,14 @@
     (let [ds  (dataset/->dataset [{:geometry (f/point 0 0) :zoning "R1" :setback 12}
                                   {:geometry (f/point 1 1) :zoning "R2" :setback 8}])
           out (dataset/map-layer ds {:name "parcels" :kind :line
-                                     :color-by :zoning :offset 2 :opacity 0.4})]
+                                     :color-by :zoning :offset 2 :opacity 0.4
+                                     :replaces-basemap-buildings true})]
       (is (true? (:layer out)) "tagged so the host can tell it from a dataset")
       (is (= "parcels" (:var out)))
       (is (= "line" (get-in out [:spec :kind])))
       (is (= 2 (get-in out [:spec :offset])))
       (is (= 0.4 (get-in out [:spec :opacity])))
+      (is (true? (get-in out [:spec :replaces-basemap-buildings])))
       ;; the host matches this against a geojson property name, and those
       ;; emit through (str k)
       (is (= (str :zoning) (get-in out [:spec :color-by])))

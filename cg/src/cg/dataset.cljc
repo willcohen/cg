@@ -2347,10 +2347,11 @@
 (defn map-layer
   "Sink: converts a table to map-layer data {:layer true :var :geojson
    :spec} for the host. opts: :kind (:fill or :line), :color, :color-by,
-   :colors, :popup, :label-by, :offset, :opacity, :counts, :name, :geometry.
-   Needs EPSG:4326. On the JVM, the metadata key :dataset of the layer holds
-   `dataset`, because a backend session keeps it and the host gets only the
-   GeoJSON."
+   :colors, :popup, :label-by, :offset, :opacity, :counts, :name, :geometry,
+   :replaces-basemap-buildings (the host hides the buildings of its basemap
+   while the layer is on the map). Needs EPSG:4326. On the JVM, the
+   metadata key :dataset of the layer holds `dataset`, because a backend
+   session keeps it and the host gets only the GeoJSON."
   ([dataset] (map-layer dataset nil))
   ([dataset opts]
    (let [opts (plain-spec opts)
@@ -2374,7 +2375,8 @@
                        :popup (some-> (:popup opts) named-data)
                        :offset (:offset opts)
                        :opacity (:opacity opts)
-                       :counts (:counts opts)}}]
+                       :counts (:counts opts)
+                       :replaces-basemap-buildings (:replaces-basemap-buildings opts)}}]
      #?(:clj (with-meta layer {:dataset dataset}) :cljs layer))))
 
 (defn report-table

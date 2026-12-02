@@ -23,6 +23,19 @@
     (mc/install-viewport-refetch! (fake-map spy) (fn [_bbox] nil) 300)
     (is (fn? (aget spy "moveend")))))
 
+(deftest a-layer-can-hide-the-basemap-buildings
+  (let [layers #js {"building" #js {:id "building" :source-layer "building"}
+                    "road"     #js {:id "road" :source-layer "transportation"}}
+        calls  #js {}
+        m      #js {:getLayersOrder    (fn [] #js ["road" "building"])
+                    :getLayer          (fn [id] (aget layers id))
+                    :setLayoutProperty (fn [id k v] (aset calls id (str k "=" v)))}]
+    (is (mc/replaces-basemap-buildings? #js [#js {:spec #js {"replaces-basemap-buildings" true}}]))
+    (is (not (mc/replaces-basemap-buildings? #js [#js {:spec #js {:kind "fill"}} #js {:spec nil}])))
+    (mc/show-basemap-buildings! m false)
+    (is (= "visibility=none" (aget calls "building")))
+    (is (nil? (aget calls "road")))))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)

@@ -617,6 +617,22 @@
 (defn- building-layer? [layer]
   (= "building" (or (aget layer "sourceLayer") (aget layer "source-layer"))))
 
+(defn replaces-basemap-buildings?
+  "True when the spec of one of `infos`, values of the layer info, has
+   :replaces-basemap-buildings."
+  [infos]
+  (.some infos (fn [info] (= true (some-> info (aget "spec") (aget "replaces-basemap-buildings"))))))
+
+;; Footprints of another source do not match the basemap ones, and two sets
+;; of footprints on one map confuse each measure drawn to a building.
+(defn show-basemap-buildings!
+  "Shows or hides each building layer of the basemap."
+  [m show?]
+  (.forEach (.getLayersOrder m)
+            (fn [id]
+              (when (building-layer? (.getLayer m id))
+                (.setLayoutProperty m id "visibility" (if show? "visible" "none"))))))
+
 ;; The fill paint goes under the basemap buildings, because a blend mode does
 ;; not exist in MapLibre and a footprint must show through a parcel color.
 ;; Its outline and highlight stay above them.
@@ -692,6 +708,7 @@
     (.forEach (aget plan "remove")
               (fn [layer-id] (remove-var! m (.substring layer-id 7))))
     (.forEach upserts (fn [l] (upsert-layer! m added l)))
+    (show-basemap-buildings! m (not (replaces-basemap-buildings? (js/Object.values @!layer-info))))
     (when (pos? (.-length added))
       (when-let [bounds (ms/bounds-of added)]
         (.fitBounds m bounds #js {:padding 50 :animate true})))))
