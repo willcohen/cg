@@ -541,7 +541,7 @@
 ;;   :pointed-rear-step, :pointed-rear-max
 ;;                                     the step and the depth of the imaginary
 ;;                                     rear probe of a pointed lot
-;; Three keys are optional:
+;; Four keys are optional:
 ;;   :min-share-on-lot                 a building that is not the main
 ;;                                     building counts toward the coverage
 ;;                                     and the accessory area only when this
@@ -564,6 +564,12 @@
 ;;                                small-dwelling lot
 ;;     :max-height                the largest height of a one-story
 ;;                                structure
+;;   :fallback-rear                    false: a mid-block lot whose edges
+;;                                     each fail the rear test has no rear,
+;;                                     as in a code whose rear lot line
+;;                                     must be opposite the front. Without
+;;                                     the key, the edge farthest from the
+;;                                     primary front is the rear
 
 ;; This module names no column of a parcel layer. The caller gives the
 ;; names in the parcel schema: the :schema of the opts of
@@ -1293,13 +1299,14 @@
       ;; A bent frontage classifies :mid-block and arrives here with two
       ;; street edges. Each street edge is a front, at any width.
       :mid-block
-      (let [primary (select-primary street-edges)]
+      ;; With :fallback-rear false, a lot whose candidates each fail the rear
+      ;; test has side lines only, or the imaginary rear of a pointed lot.
+      (let [primary (select-primary street-edges)
+            sides   (classify-rear-side primary street-edges other-edges)]
         (into (mapv #(assoc % :edge-type :front) street-edges)
-              ;; A mid-block lot always has a rear. When the rear test
-              ;; rejects each candidate, the most opposite one is the rear.
-              (ensure-rear-fallback
-               (classify-rear-side primary street-edges other-edges)
-               primary centroid)))
+              (if (false? (get thresholds :fallback-rear))
+                sides
+                (ensure-rear-fallback sides primary centroid))))
 
       ;; If each street edge is narrow, the selected one stays as the only
       ;; front, because a parcel with frontage always keeps a front.
