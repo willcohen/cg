@@ -52,7 +52,7 @@ jobs:
       # have.
       - name: Build the extension
         run: |
-          (cd cg-app && bb build:vscode)
+          (cd cg-app && bb build:vscode && bb importmap:check)
           cd cg-vscode
           npm run release
           npm run bundle-webview

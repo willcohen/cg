@@ -37,7 +37,10 @@
      cg.dsl     {:message "cg.parser.* is eval-free; cg.dsl is eval-time"}
      cg.macros  {:message "cg.parser.* is eval-free; cg.macros is eval-time"}
      cg.run     {:message "cg.parser.* is eval-free; cg.run executes flows"}
-     cg.codegen {:message "cg.parser.* is eval-free; cg.codegen synthesizes forms"}}}}}
+     cg.codegen {:message "cg.parser.* is eval-free; cg.codegen synthesizes forms"}
+     cg.feature {:message "cg.parser.* is eval-free; cg.feature holds the op registry"}
+     cg.introspect {:message "cg.parser.* is eval-free; cg.introspect reads the evaluator"}
+     cg.cli     {:message "cg.parser.* is eval-free; cg.cli runs files"}}}}}
 
  ;; cg.dataset registers transform-crs as a flow operation, not as a var. It
  ;; is an operation group, and the run expands it into flow steps.

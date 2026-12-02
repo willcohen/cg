@@ -3,7 +3,6 @@
              [babashka.process :as p]
              [babashka.tasks :as tasks]
              [clojure.edn :as edn]
-             [clojure.java.io :as io]
              [clojure.string :as str])
 
   :init
@@ -273,9 +272,14 @@ symbols and adds redefined-var noise, and it makes the totals depend on the
 order of the runs and on what the cache already held.
 
 A .cg program goes through stdin, with its path in --filename. The .cg
-config silences only the namespace-name check: run/load-module loads a
-.cg module by its path, so its ns names the module, not the file path.
-cg-vscode can lint a .cg buffer the same way.
+config silences the namespace-name check: run/load-module loads a .cg
+module by its path, so its ns names the module, not the file path. It
+also silences the *warn-on-reflection* check, because a .cg file cannot
+set the flag. cg-vscode can lint a .cg buffer the same way.
+
+clj-kondo checks *warn-on-reflection* in a .clj file only. The task gives
+an error for each .cljc file that does not set it, except the generated
+files.
 
 The lint skips test/fixtures/typed-mismatch.cg on purpose: it plants
 the errors that the cg.parser.types tests look for."
@@ -294,7 +298,8 @@ the errors that the cg.parser.types tests look for."
                       [(parse-long e) (parse-long w)]))
          cg-lane-config (pr-str
                          {:linters
-                          {:namespace-name-mismatch {:level :off}}})
+                          {:namespace-name-mismatch {:level :off}
+                           :warn-on-reflection {:level :off}}})
          lint-cg (fn [target]
                    (fs/delete-tree work)
                    (fs/copy-tree seed work)
@@ -309,7 +314,13 @@ the errors that the cg.parser.types tests look for."
                      [(parse-long e) (parse-long w)]))
          cg-files (->> (concat (fs/glob "examples" "*.cg") (fs/glob "src" "**.cg"))
                        (map str)
-                       sort)]
+                       sort)
+         no-flag (->> (concat (fs/glob "src" "**.cljc") (fs/glob "test" "**.cljc")
+                              (fs/glob "bench" "**.cljc"))
+                      (map str)
+                      (remove (fn [f] (re-find (re-pattern "ts_registry|_generated") f)))
+                      (remove (fn [f] (str/includes? (slurp f) "(set! *warn-on-reflection* true)")))
+                      sort)]
      (p/sh "clj-kondo" "--lint" "src" "test" "bench" "--dependencies" "--cache" seed)
      (let [[se sw] (lint-one "src")
            [be bw] (lint-one "bench")
@@ -326,7 +337,9 @@ the errors that the cg.parser.types tests look for."
        (println (format "  bench     %4d errors  %4d warnings" be bw))
        (println (format "  test      %4d errors  %4d warnings" te tw))
        (println (format "  .cg (%2d)  %4d errors  %4d warnings" (count cg-files) ce cw))
-       (when (pos? (+ se be te ce))
+       (doseq [f no-flag]
+         (println (str "  " f ": error: *warn-on-reflection* is not set")))
+       (when (pos? (+ se be te ce (count no-flag)))
          (System/exit 1))))}
 
   ts:sync
