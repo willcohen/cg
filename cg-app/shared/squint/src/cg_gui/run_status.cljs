@@ -52,8 +52,7 @@
         stages (or (:stages run) #js [])
         i (stage-index stages label k (= "start" state))]
     (if (= "done" state)
-      (assoc run :stages (.filter stages (fn [_ j] (not= i j)))
-             :stages-done (inc (or (:stages-done run) 0)))
+      (assoc run :stages (.filter stages (fn [_ j] (not= i j))))
       (let [stage #js {:key k :label label :n (aget evt "n") :total total}]
         (assoc run :stages (if (neg? i)
                              (.concat stages #js [stage])

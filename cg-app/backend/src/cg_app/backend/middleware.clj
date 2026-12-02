@@ -10,8 +10,8 @@
 (set! *warn-on-reflection* true)
 
 (def ^:private cors-headers
-  {"Access-Control-Allow-Methods" "GET, POST, PUT, DELETE, OPTIONS"
-   "Access-Control-Allow-Headers" "Content-Type, Authorization, X-Session-Id"
+  {"Access-Control-Allow-Methods" "GET, POST, DELETE, OPTIONS"
+   "Access-Control-Allow-Headers" "Content-Type, X-Session-Id"
    "Vary" "Origin"})
 
 (defn- allowed-origin?

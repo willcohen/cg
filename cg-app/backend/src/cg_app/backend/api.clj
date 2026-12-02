@@ -262,7 +262,6 @@
                      (->> ns-map
                           (filter (fn [[k _]]
                                     (and (symbol? k)
-                                         (not (#{:obj :aliases :refers :imports :refer-clojure} k))
                                          (not= k 'require))))
                           (keep (fn [[k v]]
                                   (let [val (if (instance? sci.lang.Var v) @v v)]

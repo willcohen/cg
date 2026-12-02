@@ -715,26 +715,12 @@
                     :cljs (throw (ex-info "map-over-groups executor is JVM-only (no cljs Worker-pool port yet)"
                                           {:component (:component op-node)})))))))
 
-          ;; A per-row op in :table mode. The single op goes through
-          ;; fusion/apply-row-chain as a chain of one, because a row op must
-          ;; always get a transient row and give one, as in a fused chain.
-           (= :per-row (:row-shape op-info))
-           #?(:clj
-              (flow/lift1->step
-               (fn [wrapped-batch]
-                 (let [batch (dataset/unwrap-dataset wrapped-batch)
-                       rows (dataset/rows batch :as-maps)
-                       row-fn (with-meta
-                                (fn [row] (apply-params op-fn row params schema))
-                                (assoc (select-keys opts [:row-id-keys])
-                                       :row-reads (:reads op-info)))
-                       processed (mapv (fn [row]
-                                         (fusion/apply-row-chain row [row-fn]))
-                                       rows)]
-                   (dataset/wrap-dataset (dataset/maps->dataset processed)))))
-              :cljs
-              (per-row-step (fn [row] (apply-params op-fn row params schema))
-                            (last (str/split op-key #"/"))))
+          ;; JS: a per-row op in :table mode. On the JVM each one is a fused
+          ;; step of model->flow, which runs the rows on the pool.
+           #?@(:cljs
+               [(= :per-row (:row-shape op-info))
+                (per-row-step (fn [row] (apply-params op-fn row params schema))
+                              (last (str/split op-key #"/")))])
 
            :else
            (flow/lift1->step

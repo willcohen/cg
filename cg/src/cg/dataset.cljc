@@ -932,20 +932,6 @@
    (defn- unwrap-bundle [^FlowBundle fb]
      (.-data fb)))
 
-;; The context of each dataset in a flow, by context id:
-;; {:schema [col ...] :geom-column :geometry :row-count n
-;;  :spatial-index <HPRtree or STRtree, optional>
-;;  :candidates-fn <fn, JS, optional>}
-;; On the JVM, add-spatial-index also puts each HPRtree here, by index UUID.
-
-(def dataset-context-store (atom {}))
-
-(defn get-dataset-context [ctx-id]
-  (get @dataset-context-store ctx-id))
-
-(defn unregister-dataset-context! [ctx-id]
-  (swap! dataset-context-store dissoc ctx-id))
-
 #?(:cljs
    (do
      (defn- get-envelope-internal
@@ -963,59 +949,6 @@
      (defn- strtree-query
        [tree envelope]
        (js/globalThis.wasmts.index.strtree.STRtree.query tree envelope))))
-
-(defn register-dataset-context!
-  "Registers the context of dataset `ds` and returns the context id.
-   opts: :geom-column (default :geometry) and :build-index? (default true)."
-  ([ds] (register-dataset-context! ds {}))
-  ([ds opts]
-   (let [ctx-id #?(:clj (random-uuid)
-                   :cljs (str (random-uuid)))
-         geom-col (get opts :geom-column :geometry)
-         build-index? (get opts :build-index? true)
-         schema (vec (column-names ds))
-         row-cnt (row-count ds)
-
-         spatial-index (when (and build-index? (has-column? ds geom-col))
-                         #?(:clj
-                            (let [idx (org.locationtech.jts.index.hprtree.HPRtree.)]
-                              (doseq [row (ds/rows ds :as-maps)]
-                                (when-let [geom (get row geom-col)]
-                                  (let [^Geometry jts-geom (feature/to-jts geom)]
-                                    (.insert idx
-                                             (.getEnvelopeInternal jts-geom)
-                                             {:geometry geom
-                                              :row row}))))
-                              idx)
-                            :cljs
-                            ;; No row map in the payload: a query reads the
-                            ;; row from the table with :row-idx.
-                            (let [idx (create-strtree)
-                                  geoms (column ds geom-col)]
-                              (dotimes [i (count geoms)]
-                                (when-let [geom (nth geoms i)]
-                                  (strtree-insert! idx (get-envelope-internal geom)
-                                                   {:geometry geom
-                                                    :row-idx i})))
-                              idx)))
-
-         context {:schema schema
-                  :geom-column geom-col
-                  :row-count row-cnt
-                  :spatial-index spatial-index}]
-
-     (swap! dataset-context-store assoc ctx-id context)
-     ctx-id)))
-
-(defn query-context-index
-  "Queries the spatial index of a registered context with an Envelope.
-   Returns {:geometry g :row row-map} (JVM) or {:geometry g :row-idx n} (CLJS)
-   for each feature whose envelope meets it."
-  [ctx-id envelope]
-  (when-let [ctx (get-dataset-context ctx-id)]
-    (when-let [idx (:spatial-index ctx)]
-      #?(:clj (.query ^HPRtree idx envelope)
-         :cljs (vec (strtree-query idx envelope))))))
 
 (defn- check-geometry-column!
   "Throws when a transform-crs batch has rows and no `geom-col` column, for
@@ -1055,19 +988,10 @@
        (:spatial (meta ds)))
 
      (defn get-spatial-index
-       "The :spatial entry of the index of `ds` on `geom-column`, or nil. The
-        1-arity gives the one index of `ds`, and throws when `ds` has more
-        than one index."
-       ([ds]
-        (let [s (get-spatial-indices ds)]
-          (case (count s)
-            0 nil
-            1 (first s)
-            (throw (ex-info "The dataset has more than one spatial index. Give the geometry column."
-                            {:geometry-columns (mapv :geometry-column s)})))))
-       ([ds geom-column]
-        (first (clojure.core/filter #(= (:geometry-column %) geom-column)
-                                    (get-spatial-indices ds)))))
+       "The :spatial entry of the index of `ds` on `geom-column`, or nil."
+       [ds geom-column]
+       (first (clojure.core/filter #(= (:geometry-column %) geom-column)
+                                   (get-spatial-indices ds))))
 
      (defn has-spatial-index?
        "True when `ds` has an index on `geom-column` (default :geometry, as

@@ -152,7 +152,6 @@
     ]
   },
   "scripts": {
-    "watch": "chokidar 'src/**/*.cljs' 'src/**/*.cljc' -c 'npm run compile'",
     "compile": "node build-extension.mjs",
     "release": "node build-extension.mjs --minify",
     "bundle-webview": "node webview-bundle/esbuild.webview.mjs",
@@ -167,7 +166,6 @@
   },
   "devDependencies": {
     "@xyflow/react": "^12.0.0",
-    "chokidar-cli": "^3.0.0",
     "esbuild": "^0.21.0",
     "squint-cljs": "0.14.210"
   }

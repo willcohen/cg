@@ -224,9 +224,7 @@
          "›"]])
 
 (defn- failed? [status]
-  (let [s (str status)]
-    (or (.startsWith s "failed")
-        (and (.startsWith s "exited ") (not= "exited 0" s)))))
+  (.startsWith (str status) "failed"))
 
 (defn- CollapsedTab [n failed on-open]
   ;; Four border longhands, not `:border "none"` plus `:borderLeft`. squint

@@ -181,13 +181,6 @@
                (println "Cleaned" dir)))
            (println "✓ Cleaned all build artifacts"))}
 
-  run
-  {:doc "Run a .cg file with the cg runner (usage: bb run <file.cg>)"
-   ;; The canvas Run button calls `bb run <path>` from the nearest bb.edn.
-   ;; The builtin run reads the path as a task name and fails.
-   :override-builtin true
-   :task (apply shell {:dir "../cg"} "bb" "run" *command-line-args*)}
-
   backend:dev
   {:doc "Start JVM backend HTTP server"
    :task (do
@@ -229,11 +222,6 @@
            (future (shell "npx" "chokidar" "shared/squint/src/**/*.cljs" "-c" "bb bundle:canvas"))
            (Thread/sleep 1000)
            (shell {:dir "app"} "node" "serve.mjs"))}
-
-  build:web
-  {:doc "Build web UI for production (squint app shell -> app/dist via esbuild)"
-   :depends [css:build bundle:app]
-   :task (println "✓ Web built: app/dist/cg-app.mjs (+ shared/ui/public css/vendor served by app/serve.mjs)")}
 
   test:backend
   {:doc "Run backend tests (JVM integration tests)"

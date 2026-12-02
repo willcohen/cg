@@ -11,7 +11,6 @@
             [cg-app.ui.state :as state]
             [cg-app.ui.session :as session]
             [cg-app.ui.layers :as layers]
-            [cg-app.ui.runtime :as rt]
             [cg-app.ui.carbon :as c]))
 
 (defn- ColorSwatch [^js props]
@@ -107,9 +106,7 @@
             #jsx [:div {:data-testid "sidebar-backend-note"
                         :style #js {:fontSize "11px" :opacity "0.6"
                                     :padding "2px 0 8px"}}
-                  (if (rt/js-only?)
-                    "This page runs in your browser. The session list needs the JVM backend."
-                    "Backend not connected")])
+                  "Backend not connected"])
           (when (pos? (.-length datasets))
             #jsx [c/Accordion
                   [c/AccordionItem {:title (str "Datasets (" (.-length datasets) ")")

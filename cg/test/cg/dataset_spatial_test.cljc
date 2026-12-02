@@ -155,9 +155,6 @@
     (is (= [2] (ids (ds/select-intersects d (feature/point 5 5) :footprint)))
         "the select uses the index of its own column")
     (is (true? (ds/has-spatial-index? d)))
-    #?(:clj (is (thrown-with-msg? clojure.lang.ExceptionInfo #"more than one spatial index"
-                                  (ds/get-spatial-index d))
-                "the 1-arity cannot choose an index"))
     (is (re-find #"uses the id column geometry-id"
                  (str (try (ds/add-spatial-index d :footprint :geometry-id) nil
                            (catch #?(:clj Exception :cljs :default) e (ex-message e)))))

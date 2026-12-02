@@ -100,8 +100,7 @@
     (is (= "(2/3)" (.-position v2)))
     (is (= "Fetch zoning" (.-title v3)))
     (is (nil? (.-position v3)) "one item has no marker")
-    (is (nil? (.-detail v3)))
-    (is (= 2 (:stages-done run3)))))
+    (is (nil? (.-detail v3)))))
 
 (deftest a-step-shows-its-place-in-the-flow
   (let [run (fold (started) 1000

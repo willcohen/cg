@@ -73,7 +73,7 @@
   (vscode/window.showErrorMessage "CG map: the JVM backend did not start. See the CG output.")
   (post-status! panel "the JVM backend did not start"))
 
-(defn ^:async with-tab-session!
+(defn- ^:async with-tab-session!
   "(f send sid) with the JVM session of the tab on `port`. See jvm/with-session."
   [port f]
   (let [send (jvm-client/send-to port nil)]
@@ -116,7 +116,7 @@
     (catch :default e
       (vscode/window.showErrorMessage (str "CG map (JVM) failed: " (.-message e))))))
 
-(defn ^:async handle-viewport-settled!
+(defn- ^:async handle-viewport-settled!
   "Fetches the last vars of the live JVM session for the new viewport `bbox`,
    with no new run. Only the result of the latest call renders."
   [^js panel ^js channel bbox]
@@ -161,7 +161,7 @@
                                   :model (get-in @!state [:editor/run-models uri-str])
                                   :file (path/basename file)}))))
 
-(defn ^:async run-js! [!state ^js panel ^js document]
+(defn- ^:async run-js! [!state ^js panel ^js document]
   (let [text (.getText document)
         ^js uri (.-uri document)]
     (try
@@ -191,7 +191,7 @@
       (stash-and-post! panel #js {:type "cg/layers" :layers layers})
       (post-status! panel (str "run ok (" n " result(s)), no map layer")))))
 
-(defn ^:async run-jvm!
+(defn- ^:async run-jvm!
   "Runs `document` in the JVM session of the tab, so that its datasets stay
    there."
   [!state ^js panel ^js document port]
@@ -225,7 +225,7 @@
                            :event #js {:kind "stage" :label "start the JVM backend"
                                        :state state :ts (js/Date.now)}})))
 
-(defn ^:async run-route!
+(defn- ^:async run-route!
   "lane/execute-route of the runtime choice, with the :port of the backend.
    An explicit jvm choice starts the backend. auto uses it only when it is up,
    because a first boot takes minutes."
@@ -238,7 +238,7 @@
 (defn- request! [!state ^js document runtime]
   (run-status/requested! !state (str (.-uri document)) (.. document -uri -fsPath) runtime))
 
-(defn ^:async run-in-tab! [!state ^js panel ^js document]
+(defn- ^:async run-in-tab! [!state ^js panel ^js document]
   (request! !state document (runtime/config-runtime))
   (let [route (await (run-route! !state (str (.-uri document))))]
     (cond
@@ -431,7 +431,7 @@
            (fn [^js document] (run !state (canvas-tab! !state) document)))
     (vscode/window.showInformationMessage (str label ": no .cg in view"))))
 
-(defn ^:async jvm-port!
+(defn- ^:async jvm-port!
   "Starts the JVM backend when it is down. Gives its port, or nil after an
    error message that names the command `label`. `on-stage` goes to
    runtime/ensure-backend!. It is nil when no run follows."
@@ -453,7 +453,7 @@
        (when-let [port (await (jvm-port! !state panel "CG: Show Datasets" nil))]
          (await (run-jvm-feed! panel (:runtime/output-channel @!state) port document)))))))
 
-(defn ^:async run-jvm-now! [!state ^js panel ^js document]
+(defn- ^:async run-jvm-now! [!state ^js panel ^js document]
   (if-let [port (await (jvm-port! !state panel "CG: Eval (JVM)"
                                   (backend-stage !state (str (.-uri document)))))]
     (await (run-jvm! !state panel document port))
@@ -507,7 +507,7 @@
     @!panel "starting"
     :else "closed"))
 
-(defn ^:async refresh-runtime! [!state & _]
+(defn- ^:async refresh-runtime! [!state & _]
   (let [{:keys [choice resolved reachable port]} (await (runtime/probe-runtime! !state))]
     (vscode/window.showInformationMessage
      (lane/runtime-report choice resolved (js-state) reachable port))))

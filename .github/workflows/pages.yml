@@ -29,7 +29,7 @@ jobs:
       - name: Install the packages
         run: |
           (cd cg && bb npm:install)
-          (cd cg-app && bb setup && bb vendor-deps)
+          (cd cg-app && bb setup)
       - name: Build the demo
         run: cd cg-app && bb build:demo
       - uses: actions/configure-pages@v5

@@ -384,38 +384,13 @@
      (after (error-message #(run/run-file aggregate-file nil))
             #(is (.includes (str %) "aggregate runs on the JVM only") (str %)))))
 
-(deftest test-table-mode-context-store
-  (let [points [(f/point 0 0)]
-        test-ds (dataset/->dataset {:id [1] :geometry points})
-
-        ctx-id (dataset/register-dataset-context! test-ds {:geom-column :geometry})]
-
-    ;; A context id is a string on JS.
-    #?(:clj (is (uuid? ctx-id) "Should return a UUID"))
-
-    (let [ctx (dataset/get-dataset-context ctx-id)]
-      (is (= [:id :geometry] (:schema ctx)) "Schema should match columns")
-      (is (= :geometry (:geom-column ctx)) "Geometry column should be stored")
-      (is (= 1 (:row-count ctx)) "Row count should be stored"))
-
-    (dataset/unregister-dataset-context! ctx-id)
-    (is (nil? (dataset/get-dataset-context ctx-id)) "Context should be removed")))
-
-(deftest run-model-leaves-no-dataset-context
-  (let [d (dataset/->dataset [{:n 1} {:n 2}])
-        before (set (keys @dataset/dataset-context-store))
-        added (fn [] (remove before (keys @dataset/dataset-context-store)))
-        model (run/eval-cg "(require '[cg.macros :refer [table->]]) (table-> :input (rc-incr))")
+(deftest run-model-fails-on-an-op-of-a-missing-namespace
+  (let [model (run/eval-cg "(require '[cg.macros :refer [table->]]) (table-> :input (rc-incr))")
         unknown-op (update model :nodes
                            (partial mapv #(cond-> % (= :operation (:type %)) (assoc :fn "nope.ns/f"))))]
-    (-> (after (run/run-model model {:input d} {:timeout-ms 15000})
-               (fn [out]
-                 (is (= [2 4] (mapv :doubled (dataset/rows out :as-maps))))
-                 (is (empty? (added)) "a run")
-                 (error-message #(run/run-model unknown-op {:input d} {:timeout-ms 15000}))))
-        (after (fn [msg]
-                 (is (some? msg))
-                 (is (empty? (added)) "a run that fails in the build"))))))
+    (after (error-message #(run/run-model unknown-op {:input (dataset/->dataset [{:n 1}])}
+                                          {:timeout-ms 15000}))
+           #(is (some? %)))))
 
 ;; 64001 rows is more than one batch of the default on both runtimes: 64000
 ;; rows on the JVM and 1000 on JS.

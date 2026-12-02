@@ -33,8 +33,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "build": "node esbuild.config.mjs",
-    "cg": "node bin/cg.mjs"
+    "build": "node esbuild.config.mjs"
   },
   "keywords": [
     "gis",

@@ -180,7 +180,6 @@ div.react-flow { background-color: var(--canvas-canvas); }
 .cg-crumb:hover { background: var(--canvas-hover); color: var(--canvas-ink); }
 .cg-crumb.current { color: var(--canvas-ink); cursor: default; }
 .cg-crumb.current:hover { background: none; }
-.cg-crumb-sep { color: var(--canvas-ink-muted); }
 .cg-crumb-hint { color: var(--canvas-ink-helper); padding-left: var(--canvas-sp-02); }
 
 /* An edge over a node would take the mousedown that starts a node drag. */

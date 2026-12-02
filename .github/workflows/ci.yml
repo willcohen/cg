@@ -30,7 +30,7 @@ jobs:
       - name: Install the packages
         run: |
           (cd cg && bb npm:install)
-          (cd cg-app && bb setup && bb vendor-deps)
+          (cd cg-app && bb setup)
           (cd cg-vscode && npm ci)
       - name: Test on the JS runtime
         run: cd cg && bb test:cljs

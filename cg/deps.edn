@@ -47,13 +47,10 @@
         ;; consumer no log backend. The :log alias adds one.
         org.slf4j/slf4j-api {:mvn/version "2.0.16"}}
 
- ;; tools.deps does not pass these to -M or -X runs; each alias and each bb
- ;; task restates --enable-native-access and --sun-misc-unsafe-memory-access.
- :jvm-opts ["--enable-native-access=ALL-UNNAMED"
-            "-XX:+HeapDumpOnOutOfMemoryError"
-            "-XX:NativeMemoryTracking=detail"
-            ;; web-tree-sitter loads as an ES module and needs its exports
-            "-Dpolyglot.js.esm-eval-returns-exports=true"]
+ ;; tools.deps reads :jvm-opts only in an alias. See :test, :bench and :nrepl.
+ ;; Each alias and each bb task restates --enable-native-access and
+ ;; --sun-misc-unsafe-memory-access. cg.parser.jvm sets the ES module option
+ ;; of web-tree-sitter in code.
 
  :aliases {:dev {}
 

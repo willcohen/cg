@@ -181,9 +181,7 @@ async function main() {
       const key = cmdArgs[i].substring(2);
       if (i + 1 < cmdArgs.length && !cmdArgs[i + 1].startsWith('--')) {
         const value = cmdArgs[i + 1];
-        if (key === 'format') {
-          opts[key] = value; // Will be converted to keyword by CLI
-        } else if (key === 'timeout-ms') {
+        if (key === 'timeout-ms') {
           // A squint keyword is its name, so :timeout-ms reads "timeout-ms".
           opts['timeout-ms'] = parseInt(value, 10);
         } else {
