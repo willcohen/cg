@@ -297,9 +297,15 @@
   (let [t (str s)]
     (str (.toUpperCase (.slice t 0 1)) (.slice t 1))))
 
-(defn- num-text [n] (.toLocaleString n "en-US"))
+(defn num-text
+  "`n` with a comma between each group of three digits: 6,334."
+  [n]
+  (.toLocaleString n "en-US"))
 
-(defn- count-text [n word]
+(defn count-text
+  "\"1 row\" or \"1,000 rows\": the count `n` and the word `word`, plural
+   when `n` is not 1."
+  [n word]
   (str (num-text n) " " word (when (not= 1 n) "s")))
 
 (defn- step-text
@@ -447,8 +453,8 @@
       (or (= "ok" es) (and (nil? es) (= "ok" phase)))       (ok-view run exec now)
       (or (= "error" es) (and (nil? es) (= "error" phase))) (error-view run exec now)
       (= "running" phase) (running-view run now)
-      (= "running" es)    #js {:kind "running" :title "Starting the engine"
-                               :detail "The first run loads the geometry engine."}
+      (= "running" es)    #js {:kind "running" :title "Starting the run"
+                               :detail "The first run loads the geometry library."}
       :else nil)))
 
 (defn- group-state [steps]

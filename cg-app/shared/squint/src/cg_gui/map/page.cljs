@@ -11,7 +11,8 @@
   (:require [cg-gui.map.core :as mc]
             [cg-gui.map.popup :as popup]
             [cg-gui.map.queue :as queue]
-            [cg-gui.run.js :as run-js]))
+            [cg-gui.run.js :as run-js]
+            [cg-gui.run-status :as rs]))
 
 (defn- status! [text]
   (when-let [e (js/document.getElementById "cg-exec-status")]
@@ -182,13 +183,14 @@
       (post #js {:type "cg/run-ended" :outcome "success" :count n :layer layer-var})
       (cond
         layer-var
-        (show-layers! ctx layers (str "run layer: cgdata-" layer-var " (" n " result(s))"))
+        (show-layers! ctx layers (str "run layer: cgdata-" layer-var " (" (rs/count-text n "result") ")"))
 
         (pos? (.-length layers))
-        (show-layers! ctx layers (str "run ok (" n " result(s)), with the map layers of other models"))
+        (show-layers! ctx layers (str "run ok (" (rs/count-text n "result")
+                                      "), with the map layers of other models"))
 
         :else
-        (status! (str "run ok (" n " result(s)), no map layer"))))
+        (status! (str "run ok (" (rs/count-text n "result") "), no map layer"))))
     (catch :default e
       (status! (str "run failed: " (error-text e))))
     (finally

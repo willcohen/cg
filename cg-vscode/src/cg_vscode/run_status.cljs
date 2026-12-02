@@ -86,7 +86,7 @@
   "A progress event gives no line, because a fetch sends one for each page."
   [^js evt]
   (let [label (aget evt "label")
-        rows  (fn [n] (when (number? n) (str " (" n " rows)")))]
+        rows  (fn [n] (when (number? n) (str " (" (rs/count-text n "row") ")")))]
     (case (aget evt "state")
       "start" (str "  " label (rows (aget evt "total")) "\n")
       "done"  (str "  " label ": done" (rows (aget evt "n")) "\n")
@@ -106,8 +106,8 @@
                          (= "stage" kind) (stage-text evt)
                          (= "output" kind) (aget evt "text")
                          (and (= "flow-complete" kind) (aget evt "failed-rows"))
-                         (str "  " (aget evt "flow") ": " (aget evt "failed-rows") " of "
-                              (aget evt "total-rows") " rows failed: "
+                         (str "  " (aget evt "flow") ": " (rs/num-text (aget evt "failed-rows")) " of "
+                              (rs/count-text (aget evt "total-rows") "row") " failed: "
                               (aget evt "first-error") "\n")))
     "cg/run-output" (aget msg "text")
     "cg/run-error" (str "failed: " (aget msg "message") "\n")

@@ -13,6 +13,7 @@
             ["../../../../shared/squint/src/cg_gui/run/jvm.mjs" :as jvm]
             [cg-app.ui.loader :as loader]
             ["../../../../shared/squint/src/cg_gui/run/js.mjs" :as run-js]
+            ["../../../../shared/squint/src/cg_gui/run_status.mjs" :as rs]
             ["../../../../shared/squint/src/cg_gui/run/lane.mjs" :as lane]))
 
 (defn set-exec! [m]
@@ -94,7 +95,7 @@
                ;; A failed connect and a break in the middle of a run arrive
                ;; here: the sentinel handler closes the EventSource before the
                ;; normal end of the stream.
-               (let [msg "trace stream interrupted before the execution ended (backend gone?)"]
+               (let [msg "trace stream interrupted before the execution ended (JVM backend stopped?)"]
                  (bus-post! #js {:type "cg/run-error" :message msg})
                  (finish! reject (js/Error. msg)))))))))
 
@@ -188,7 +189,7 @@
                           r))]
                 (when (current?)
                   (set-exec! {:status "ok" :runtime lane :count (aget r "count")
-                              :message (str (aget r "count") " result(s)")})))
+                              :message (rs/count-text (aget r "count") "result")})))
               (catch :default e
                 (when (current?)
                   (set-exec! {:status "error" :runtime lane

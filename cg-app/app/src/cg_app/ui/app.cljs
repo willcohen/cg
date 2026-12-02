@@ -514,9 +514,9 @@
             (when connecting?
               #jsx [:span {:className "cg-shell-connecting"
                            :data-testid "connecting-notice"
-                           :title "Starting the embedded JVM engine. Run is enabled once it answers."}
+                           :title "Starting the embedded JVM backend. Run is on when it answers."}
                     [:span {:className "cg-shell-connecting-dot"}]
-                    "Connecting to engine…"])]
+                    "Connecting to the JVM backend…"])]
            [StatusLine {:st st}]
            (when-not phone?
              #jsx [PanelToggles {:className "cg-hdr-group cg-hdr-panels" :testid "panel-toggles"
@@ -540,7 +540,7 @@
             #jsx [:div {:className "cg-exec-banner"
                         :data-testid "backend-flap-banner"
                         :data-exec-status "error"}
-                  "The engine keeps restarting. Try quitting and reopening CG."])
+                  "The JVM backend keeps restarting. Quit CG and open it again."])
           [status-view/RunStatus {:exec (:exec st)
                                   :outputs (hidden-outputs st)
                                   :onShow (fn [k] (show-panel! bp k))

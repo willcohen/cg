@@ -37,7 +37,7 @@
   (let [done (aget p "done")
         total (aget p "total")]
     (str (num-text done)
-         (cond (some? total) (str " / " (num-text total) " rows")
+         (cond (some? total) (str " of " (num-text total) " rows")
                (= 1 done) " row"
                :else " rows"))))
 

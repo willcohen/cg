@@ -16,6 +16,7 @@
             ;; The alias is `cn`, not `nodes`: App binds a local `nodes`, and
             ;; squint resolves `nodes/x` against the local.
             [cg-gui.canvas.nodes :as cn]
+            [cg-gui.run-status :as rs]
             [cg-gui.trace-state :as tstate]
             [cg-gui.canvas.toolbar :as toolbar]
             [cg-gui.canvas.palette :as palette]
@@ -483,7 +484,7 @@
   (let [n (aget m "count")]
     (cond
       (= "error" (aget m "outcome")) "failed"
-      (some? n)                      (str "ok, " n " result(s)")
+      (some? n)                      (str "ok, " (rs/count-text n "result"))
       :else                          "ok")))
 
 (defn App []

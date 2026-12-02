@@ -76,8 +76,8 @@
       (is (re-find #"^\[\d\d:\d\d:\d\d\] started a\.cg on JS$" (aget lines 1)))
       (is (= "  start worker pool" (aget lines 2)))
       (is (= "  start worker pool: done" (aget lines 3)) "no line for a progress event")
-      (is (= "  reproject to EPSG:4326 (6334 rows)" (aget lines 4)))
-      (is (= "  reproject to EPSG:4326: done (6334 rows)" (aget lines 5))))
+      (is (= "  reproject to EPSG:4326 (6,334 rows)" (aget lines 4)))
+      (is (= "  reproject to EPSG:4326: done (6,334 rows)" (aget lines 5))))
     (is (= 2 (aget ch "shown")) "the request and the run start show the channel")
     (is (= "cg/run-output" (aget (aget posted 0) "type")) "the canvas console gets the request")
     (run-status/stop! !state)))
@@ -91,7 +91,7 @@
                                  :first-error "the :schema of opts has no parcel-id-keys"}))
     (post !state (trace-msg #js {:kind "flow-complete" :flow "to-4326" :ms 10}))
     (post !state (trace-msg #js {:kind "output" :stream "out" :text "sum: 5806 parcels\n"}))
-    (is (= (str "  analyze-parcels-body: 6334 of 6334 rows failed: "
+    (is (= (str "  analyze-parcels-body: 6,334 of 6,334 rows failed: "
                 "the :schema of opts has no parcel-id-keys\n"
                 "sum: 5806 parcels\n")
            (aget ch "text"))

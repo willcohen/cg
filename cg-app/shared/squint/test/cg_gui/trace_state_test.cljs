@@ -29,7 +29,7 @@
 
 (deftest rows-progress-gives-done-of-total
   (let [p (ts/node-progress #js {:kind "rows-progress" :done 250 :total 1000})]
-    (is (= "250 / 1,000 rows" (ts/progress-text p)))
+    (is (= "250 of 1,000 rows" (ts/progress-text p)))
     (is (= "25%" (ts/progress-pct p)))))
 
 (deftest another-event-gives-no-progress

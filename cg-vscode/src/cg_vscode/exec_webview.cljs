@@ -16,6 +16,7 @@
             [cg-vscode.modules :as modules]
             ["../../../cg-app/shared/squint/src/cg_gui/run/lane.mjs" :as lane]
             ["../../../cg-app/shared/squint/src/cg_gui/run/js.mjs" :as run-js]
+            ["../../../cg-app/shared/squint/src/cg_gui/run_status.mjs" :as rs]
             [cg-vscode.run-relay :as relay]
             [cg-vscode.run-status :as run-status]
             [cg-vscode.runtime :as runtime]
@@ -189,7 +190,7 @@
       (post m))
     (if (pos? (.-length layers))
       (stash-and-post! panel #js {:type "cg/layers" :layers layers})
-      (post-status! panel (str "run ok (" n " result(s)), no map layer")))))
+      (post-status! panel (str "run ok (" (rs/count-text n "result") "), no map layer")))))
 
 (defn- ^:async run-jvm!
   "Runs `document` in the JVM session of the tab, so that its datasets stay

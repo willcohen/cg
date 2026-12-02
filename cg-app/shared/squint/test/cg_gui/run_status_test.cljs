@@ -360,7 +360,7 @@
         early (rs/run-view rs/idle-run {:status "running" :runtime "js"} 0)
         failed (rs/run-view rs/idle-run {:status "error" :message "cg module not loaded yet"} 0)]
     (is (= ["refused" "Run refused" "backend unreachable"] (said refused)))
-    (is (= ["running" "Starting the engine" "The first run loads the geometry engine."] (said early)))
+    (is (= ["running" "Starting the run" "The first run loads the geometry library."] (said early)))
     (is (= ["error" "Run failed" "cg module not loaded yet"] (said failed)))))
 
 (deftest the-exec-end-state-wins-over-a-late-bus-message

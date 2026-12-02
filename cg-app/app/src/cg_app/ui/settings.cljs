@@ -43,6 +43,6 @@
             "Re-probe"]
            [:span {:data-testid "resolved-line"}
             (str "resolved: " (or (:runtime-resolved st) "js")
-                 " | backend: " (cond (true? (:backend-available st)) "up"
+                 " | JVM backend: " (cond (true? (:backend-available st)) "up"
                                       (false? (:backend-available st)) "down"
                                       :else "unknown"))]]]))

@@ -45,5 +45,5 @@
     (if (and (= resolved "jvm") (not jvm-reachable?))
       {:refused true
        :runtime "jvm"
-       :reason "JVM runtime selected but the backend is unreachable"}
+       :reason "The JVM backend is not reachable."}
       {:refused false :runtime resolved})))

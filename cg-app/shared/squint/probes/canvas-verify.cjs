@@ -216,7 +216,7 @@ async function rowsProgress(page, check) {
   }, id);
   // The stat line formats counts as en-US, whatever the locale of the page.
   const rows = (done) => page.evaluate(([d, t]) =>
-    d.toLocaleString('en-US') + ' / ' + t.toLocaleString('en-US') + ' rows', [done, TOTAL]);
+    d.toLocaleString('en-US') + ' of ' + t.toLocaleString('en-US') + ' rows', [done, TOTAL]);
 
   await h.sendFlow(page, SIMPLE);
   await h.waitForNodes(page, [IDS.loader, IDS.buffer, IDS.simplify]);
@@ -312,8 +312,8 @@ async function runEndStatus(page, check) {
   await page.click('[data-testid="console-show"]');
   await page.waitForTimeout(100);
   const counted = await status();
-  check('a run that ends with a count shows "ok, 3 result(s)"',
-    counted === 'ok, 3 result(s)', counted);
+  check('a run that ends with a count shows "ok, 3 results"',
+    counted === 'ok, 3 results', counted);
 
   const failed = await endWith({ outcome: 'error' });
   check('a run that ends with an error shows "failed"', failed === 'failed', failed);
