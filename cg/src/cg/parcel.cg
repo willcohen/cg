@@ -1447,10 +1447,48 @@
      :envelope-ratio (if (> lot-area 0) (/ envelope-area lot-area) 0)
      :street-frontage front-length}))
 
+(defn- with-pieces
+  "Give `group` and each street edge of `street-edges` that is shorter than
+   :min-frontage-length and on the line of a member of `group`. The edge
+   detection can divide one street line, and a short piece is in no
+   frontage group."
+  [group street-edges thresholds]
+  (let [min-l   (threshold thresholds :min-frontage-length)
+        member? (fn [e] (some #(identical? (:edge %) (:edge e)) group))]
+    (into (vec group)
+          (filter (fn [e]
+                    (and (not (member? e))
+                         (< (geo/length (:edge e)) min-l)
+                         (some #(same-street-frontage? % e thresholds) group)))
+                  street-edges))))
+
+(defn lot-frontage
+  "Give the lot frontage: the length of the frontage group that holds the
+   :primary-front edge of `typed-edges`, with each short street piece on its
+   line. :street-frontage also includes the second street of a corner lot or
+   a through lot. A lot with no :primary-front edge has one frontage, and the
+   result is the length of all of its groups. The result is nil for a lot
+   with no street edge, because cg cannot tell a lot with no street from a
+   street that the edge detection did not find."
+  [typed-edges thresholds]
+  (let [street-edges (filterv #(= :street (:abutting %)) typed-edges)
+        groups (frontage-groups (qualifying-frontages street-edges thresholds) thresholds)
+        primary (first (filter #(= :primary-front (:edge-type %)) typed-edges))
+        total (fn [edges]
+                (reduce + 0.0 (map #(geo/length (:edge %))
+                                   (with-pieces edges street-edges thresholds))))]
+    (cond
+      (empty? groups) nil
+      (nil? primary) (total (apply concat groups))
+      ;; A primary front shorter than :min-frontage-length is in no group.
+      :else (total (or (first (filter (fn [g] (some #(identical? (:edge %) (:edge primary)) g))
+                                      groups))
+                       [primary])))))
+
 (defn ^:op analyze-parcel-edges
   {:row-reads #{:geometry :parcel-edges :edge-method}
    :row-writes #{:parcel-id :geometry :edges :edge-method :street-edge-count :lot-edge-count :lot-type
-                 :corner? :through? :frontage-count}
+                 :corner? :through? :frontage-count :lot-frontage}
    :outputs {:result {:type :map}}}
   [^:row ^{:type :map} parcel-row
    ^{:type :dataset} parcels-ds
@@ -1519,7 +1557,8 @@
      ;; two flags.
      :corner? (:corner? frontage-info)
      :through? (:through? frontage-info)
-     :frontage-count (:frontage-count frontage-info)}))
+     :frontage-count (:frontage-count frontage-info)
+     :lot-frontage (lot-frontage typed-edges thresholds)}))
 
 (defn- default-building-height
   "Give the :building-height of the main-building map. This fn is the
@@ -1629,7 +1668,7 @@
 (defn ^:op analyze-parcel
   {:row-reads #{:geometry}
    :row-writes #{:parcel-id :edges :edge-method :street-edge-count :lot-edge-count
-                 :lot-type :corner? :through? :frontage-count
+                 :lot-type :corner? :through? :frontage-count :lot-frontage
                  :envelope :metrics :buildings-analyzed?
                  :main-building :main-building-footprint-area :main-building-height
                  :accessory-building-footprint-area}
