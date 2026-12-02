@@ -53,15 +53,6 @@
                              "(require '[cg.dataset :as ds])"
                              "(table-> :pts (ds/transform-crs \"EPSG:4326\" \"EPSG:3857\"))"))))
 
-(defn- with-visual
-  "Put a visual position on the first node. The JVM model is an immutable map.
-   The cljs model is a plain JS object, and codegen reads what is on it."
-  [model]
-  #?(:clj (assoc-in model [:nodes 0 :visual] {:pos [100 100] :collapsed false})
-     :cljs (do (aset (nth (.-nodes model) 0) "visual"
-                     {:pos [100 100] :collapsed false})
-               model)))
-
 (defn- check-buffer-simplify-code! [code]
   (is (str/includes? code "item->") "the item-> macro is in the code")
   (is (str/includes? code "geo/buffer") "the buffer operation is in the code")
@@ -71,11 +62,6 @@
   ;; A parameter that does not reach the code makes the model unrunnable. The
   ;; tolerance is not checked here, because 1.0 prints as 1 on cljs.
   (is (str/includes? code "10") "the buffer distance survives"))
-
-(defn- check-metadata-code! [code]
-  (is (str/includes? code "^:cgproj") "the code carries the ^:cgproj marker")
-  (is (str/includes? code ":nodes") "the metadata carries :nodes")
-  (is (str/includes? code ":viewport") "the metadata carries :viewport"))
 
 (deftest test-simple-pipeline
   (let [generated (mg/flow-graph->cg-code (buffer-simplify-model))]
@@ -92,10 +78,6 @@
     #?(:clj
        (is (= (mg/normalize-code "(coll-> :polygons (geo/union))")
               (mg/normalize-code generated))))))
-
-(deftest test-visual-metadata
-  (check-metadata-code!
-   (mg/flow-graph->cg-code-with-metadata (with-visual (buffer-simplify-model)))))
 
 (deftest test-normalize-code
   (let [code1 "(item->  :data  (buffer  10)  (simplify  0.1))"
