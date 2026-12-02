@@ -2479,6 +2479,18 @@
              :else (summarize-table result))]
      (assoc t :title (or (:title opts) "report")))))
 
+(defn thousands
+  "The integer nearest the number `n` as text, with a comma between each
+   group of three digits: 1234567.4 gives \"1,234,567\" and -1234 gives
+   \"-1,234\". A half rounds up, as Math/round does on the JVM and JS."
+  [n]
+  (let [r      #?(:clj (Math/round (double n)) :cljs (js/Math.round n))
+        digits (str (if (neg? r) (- r) r))
+        head   (mod (count digits) 3)
+        groups (map (fn [i] (subs digits i (+ i 3))) (range head (count digits) 3))]
+    (str (when (neg? r) "-")
+         (apply str (interpose "," (if (pos? head) (cons (subs digits 0 head) groups) groups))))))
+
 (feature/register-operation! "cg.dataset/map-layer"
                              {:type :sink
                               :params [{:name :opts :required false :type :map}]

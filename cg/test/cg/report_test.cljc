@@ -112,6 +112,10 @@
     (is (= :threw (try (ds/quantile xs 1.5) :no
                        (catch #?(:clj Exception :cljs :default) _ :threw))))))
 
+(deftest thousands-puts-a-comma-between-each-group-of-three-digits
+  (is (= ["0" "999" "1,000" "39,472" "1,234,567" "-1,234" "-999" "1,000"]
+         (mapv ds/thousands [0 999 1000.4 39472 1234567 -1234 -999.4 999.5]))))
+
 (def ^:private stats-spec
   {:value :units
    :scope :d :scopes [:rs-2 :rs-3]
