@@ -2349,7 +2349,9 @@
    :spec} for the host. opts: :kind (:fill or :line), :color, :color-by,
    :colors, :popup, :label-by, :offset, :opacity, :counts, :name, :geometry,
    :replaces-basemap-buildings (the host hides the buildings of its basemap
-   while the layer is on the map). Needs EPSG:4326. On the JVM, the
+   while the layer is on the map), :link-key (a column: a click on a
+   feature focuses its value, and each layer with a :link-key then shows
+   only the features of that value). Needs EPSG:4326. On the JVM, the
    metadata key :dataset of the layer holds `dataset`, because a backend
    session keeps it and the host gets only the GeoJSON."
   ([dataset] (map-layer dataset nil))
@@ -2367,6 +2369,7 @@
                        ;; (str c), not (name c): the host matches a geojson property
                        ;; name, and dataset->geojson-string writes those with (str k).
                        :color-by (when-let [c (:color-by opts)] (str c))
+                       :link-key (when-let [k (:link-key opts)] (str k))
                        ;; Pairs, because JSON keeps the order of an array.
                        :colors (when-let [c (:colors opts)]
                                  (mapv (fn [[value color]] [(str (value-name value)) color]) c))

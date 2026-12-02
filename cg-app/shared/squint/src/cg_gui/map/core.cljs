@@ -196,18 +196,66 @@
                                      #js [(+ (.-x p) 4) (+ (.-y p) 4)]]
                               opts))))
 
+(defonce ^:private !focus (atom nil))
+
+(defn- link-key-of [info]
+  (some-> info (aget "spec") (aget "link-key")))
+
+(defn focus-value
+  "The value to focus from the clicked features `feats`: the :link-key
+   property of the first feature whose var has a :link-key in its spec, as
+   a string. `infos` maps a var name to its layer info. nil when no feature
+   has one."
+  [feats infos]
+  (some (fn [f]
+          (let [var-name (.substring (aget (aget f "layer") "id") 7)
+                k        (link-key-of (aget infos var-name))
+                v        (when k (aget (aget f "properties") k))]
+            (when (some? v) (str v))))
+        feats))
+
+(defn focus-filter
+  "The filter that keeps the features whose property `k` is `v`, or nil,
+   which keeps each feature."
+  [k v]
+  (when (and k (some? v))
+    #js ["==" #js ["to-string" #js ["get" k]] (str v)]))
+
+(declare var-layer-ids)
+
+(defn apply-focus!
+  "Shows only the features of the value `v` in each layer of a var of
+   `infos` with a :link-key. nil shows each feature again."
+  [m infos v]
+  (reset! !focus v)
+  (.forEach (js/Object.keys infos)
+            (fn [var-name]
+              (when-let [k (some-> (aget infos var-name) (aget "spec") (aget "link-key"))]
+                (.forEach (var-layer-ids var-name)
+                          (fn [id]
+                            (when (.getLayer m id)
+                              (.setFilter m id (focus-filter k v)))))))))
+
 (defn install-inspect!
   "Installs identify: a click on a feature selects it and shows its card, and a
-   click on empty map clears it. Hover sets the feature state and the cursor."
+   click on empty map clears it. A click on a feature of a layer with a
+   :link-key also focuses its value (apply-focus!), and a click on empty map
+   or the close of the panel clears the focus. Hover sets the feature state
+   and the cursor."
   [m]
   (popup/install-css!)
-  (let [ctx   (build-identify-panel! (.getContainer m) (fn [] (select! m #js [])))
+  (let [ctx   (build-identify-panel! (.getContainer m)
+                                     (fn [] (select! m #js []) (apply-focus! m @!layer-info nil)))
         panel (aget ctx "panel")
         body  (aget ctx "body")]
     (.on m "click"
          (fn [e]
-           (let [feats (hits m (.-point e))]
+           (let [feats (hits m (.-point e))
+                 v     (focus-value feats @!layer-info)]
              (select! m feats)
+             (cond
+               (some? v)                (apply-focus! m @!layer-info v)
+               (zero? (.-length feats)) (apply-focus! m @!layer-info nil))
              (if (pos? (.-length feats))
                (render-identify! panel body feats)
                (hide-identify! panel)))))
@@ -709,6 +757,8 @@
               (fn [layer-id] (remove-var! m (.substring layer-id 7))))
     (.forEach upserts (fn [l] (upsert-layer! m added l)))
     (show-basemap-buildings! m (not (replaces-basemap-buildings? (js/Object.values @!layer-info))))
+    ;; A new or restyled layer has no filter, therefore the focus goes on again.
+    (when (some? @!focus) (apply-focus! m @!layer-info @!focus))
     (when (pos? (.-length added))
       (when-let [bounds (ms/bounds-of added)]
         (.fitBounds m bounds #js {:padding 50 :animate true})))))

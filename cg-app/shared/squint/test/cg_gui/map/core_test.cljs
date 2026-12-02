@@ -36,6 +36,25 @@
     (is (= "visibility=none" (aget calls "building")))
     (is (nil? (aget calls "road")))))
 
+;; The click hits a building, which has no :link-key, then a shed of parcel
+;; 123. The sheds and the curbs share the focus, each by its own property.
+(deftest a-click-focuses-the-parcel-in-each-linked-layer
+  (let [infos   #js {"buildings" #js {:spec #js {:kind "fill"}}
+                     "sheds"     #js {:spec #js {"link-key" "parcel-id"}}
+                     "curbs"     #js {:spec #js {"link-key" "parcel-id"}}}
+        feats   #js [#js {:layer #js {:id "cgdata-buildings"} :properties #js {}}
+                     #js {:layer #js {:id "cgdata-sheds"} :properties #js {"parcel-id" 123}}]
+        filters #js {}
+        m       #js {:getLayer  (fn [id] (contains? #{"cgdata-sheds" "cglabel-sheds" "cgdata-curbs"} id))
+                     :setFilter (fn [id f] (aset filters id (if f (js/JSON.stringify f) "none")))}]
+    (is (= "123" (mc/focus-value feats infos)))
+    (mc/apply-focus! m infos "123")
+    (is (= "[\"==\",[\"to-string\",[\"get\",\"parcel-id\"]],\"123\"]" (aget filters "cgdata-sheds")))
+    (is (= "[\"==\",[\"to-string\",[\"get\",\"parcel-id\"]],\"123\"]" (aget filters "cgdata-curbs")))
+    (is (nil? (aget filters "cgdata-buildings")) "a layer with no :link-key keeps each feature")
+    (mc/apply-focus! m infos nil)
+    (is (= "none" (aget filters "cglabel-sheds")))))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)

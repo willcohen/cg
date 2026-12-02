@@ -415,7 +415,7 @@
                                   {:geometry (f/point 1 1) :zoning "R2" :setback 8}])
           out (dataset/map-layer ds {:name "parcels" :kind :line
                                      :color-by :zoning :offset 2 :opacity 0.4
-                                     :replaces-basemap-buildings true})]
+                                     :replaces-basemap-buildings true :link-key :zoning})]
       (is (true? (:layer out)) "tagged so the host can tell it from a dataset")
       (is (= "parcels" (:var out)))
       (is (= "line" (get-in out [:spec :kind])))
@@ -425,6 +425,7 @@
       ;; the host matches this against a geojson property name, and those
       ;; emit through (str k)
       (is (= (str :zoning) (get-in out [:spec :color-by])))
+      (is (= (str :zoning) (get-in out [:spec :link-key])) "the same name as a property")
       (let [parsed (parse-json (:geojson out))]
         (is (= "FeatureCollection" (get parsed "type")))
         (is (= 2 (count (get parsed "features"))))
