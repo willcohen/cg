@@ -113,11 +113,13 @@
     (let [real (set ids)
           to-set (set tos)
           next-of (zipmap froms tos)
-          path (take-while some? (iterate #(get next-of %)
-                                          (first (remove #(contains? to-set %) ids))))]
+          ;; One more step than the nodes, so that a cycle ends the walk.
+          path (take (inc (count ids))
+                     (take-while some? (iterate #(get next-of %)
+                                                (first (remove #(contains? to-set %) ids)))))]
       (is (every? #(contains? real %) (concat froms tos))
           "each edge points at a real node")
-      (is (= real (set path)) "the edges make one path through each node"))))
+      (is (= (sort ids) (sort path)) "the edges make one path through each node"))))
 
 ;; The cljs reprojection runs on the joint pool: the proj handler and the
 ;; wasmts handler are on the same worker, so the coordinates do not cross a

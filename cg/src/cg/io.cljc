@@ -118,7 +118,37 @@
        (let [inner (-> ring-str str/trim (subs 1) (subs 0 (dec (count (str/trim ring-str)))))]
          (parse-wkt-coords inner)))
 
-     (defn- wkt->geojson-geometry [wkt-str]
+     (def ^:private geojson-type-names
+       {"POINT" "Point" "MULTIPOINT" "MultiPoint" "LINESTRING" "LineString"
+        "MULTILINESTRING" "MultiLineString" "POLYGON" "Polygon"
+        "MULTIPOLYGON" "MultiPolygon"})
+
+     (defn- empty-wkt->geojson-geometry
+       "The GeoJSON of an empty WKT geometry, such as POINT EMPTY, or nil.
+        JTS GeoJsonWriter gives the type and no coordinates."
+       [wkt]
+       (let [[t e] (str/split (str/upper-case wkt) #"\s+")]
+         (when (= "EMPTY" e)
+           (if (= "GEOMETRYCOLLECTION" t)
+             {:type "GeometryCollection" :geometries []}
+             (when-let [gt (get geojson-type-names t)]
+               {:type gt :coordinates []})))))
+
+     (defn- top-level-parts
+       "The parts of `s` between its commas at paren depth 0, trimmed."
+       [s]
+       (loop [i 0 depth 0 start 0 parts []]
+         (if (>= i (count s))
+           (conj parts (str/trim (subs s start)))
+           (let [c (.charAt s i)]
+             (cond
+               (= c "(") (recur (inc i) (inc depth) start parts)
+               (= c ")") (recur (inc i) (dec depth) start parts)
+               (and (= c ",") (zero? depth))
+               (recur (inc i) depth (inc i) (conj parts (str/trim (subs s start i))))
+               :else (recur (inc i) depth start parts))))))
+
+     (defn- nonempty-wkt->geojson-geometry [wkt-str]
        (let [wkt (str/trim wkt-str)
              space-idx (str/index-of wkt " ")
              paren-idx (str/index-of wkt "(")
@@ -162,6 +192,19 @@
                                  polygons)})
 
            (throw (js/Error. (clojure.core/str "Unknown WKT geometry type: " geom-type))))))
+
+     (defn- wkt->geojson-geometry [wkt-str]
+       (let [wkt (str/trim wkt-str)]
+         (cond
+           (empty-wkt->geojson-geometry wkt) (empty-wkt->geojson-geometry wkt)
+
+           (str/starts-with? (str/upper-case wkt) "GEOMETRYCOLLECTION")
+           {:type "GeometryCollection"
+            :geometries (mapv wkt->geojson-geometry
+                              (top-level-parts (subs wkt (inc (str/index-of wkt "("))
+                                                     (str/last-index-of wkt ")"))))}
+
+           :else (nonempty-wkt->geojson-geometry wkt))))
 
      (defn write-geojson
        "Write a WasmTS Geometry to a GeoJSON string."
@@ -806,6 +849,12 @@
                             "")]
          (str base extras)))
 
+     (defn- redact-token
+       "`url` with the value of its token query param hidden, because an error
+        text goes to the trace and to the screen."
+       [url]
+       (.replace url (js/RegExp. "([?&]token=)[^&]*" "g") "$1***"))
+
      (defn- ^:async load-gdal-url
        "Open an ESRIJSON: query URL through the worker and walk it."
        [target]
@@ -814,7 +863,7 @@
          (when (or (nil? ds) (= ds 0))
            (throw (js/Error.
                    (str "cg.io/load-gdal-source: open-ex returned null for "
-                        target))))
+                        (redact-token target)))))
          (try
            (await (walk-dataset-cljs! ds))
            (finally
@@ -869,7 +918,7 @@
 
              :else
              (throw (js/Error. (str "cg.io/load-gdal-source: HTTP " status
-                                    " for " url)))))))
+                                    " for " (redact-token url))))))))
 
      (defn- ^:async field-types-cljs
        "#js {<field name> <OGR field type>} of a layer defn."

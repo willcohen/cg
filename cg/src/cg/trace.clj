@@ -110,9 +110,10 @@
     p))
 
 (defn- safe-fname-segment [s]
-  (-> (str s)
-      (str/replace #"[^A-Za-z0-9._-]" "_")
-      (subs 0 (min 64 (count (str s))))))
+  ;; The count of the replaced text, because one "_" can replace the two
+  ;; chars of a character outside the BMP.
+  (let [t (str/replace (str s) #"[^A-Za-z0-9._-]" "_")]
+    (subs t 0 (min 64 (count t)))))
 
 (defn- iso-stamp []
   (-> (Instant/now) .toString (str/replace #"[:.]" "-")))
@@ -134,18 +135,31 @@
 
 (defonce ^:private active-writer-count (atom 0))
 
+(defn- new-trace-file!
+  "Make the trace file of a run of `flow-name` in `dir`, point latest.jsonl
+   at it, and give {:target path :writer writer}."
+  [dir flow-name]
+  (let [^java.nio.file.Path traces (ensure-traces-dir! dir)
+        fname (str (safe-fname-segment flow-name) "-" (iso-stamp) ".jsonl")
+        ^java.nio.file.Path target (.resolve traces fname)]
+    (Files/createFile target (make-array FileAttribute 0))
+    (write-latest-symlink! traces target)
+    {:target target
+     :writer (BufferedWriter. (FileWriter. (.toFile target) true))}))
+
 ;; A nested flow gets no second file: the outer tap already gets its events.
 (defn open-file-writer!
   "Open a JSONL writer for one run under `traces-dir`. Returns a session for `close-file-writer!`,
    a no-op session when `traces-dir` is nil or a writer is already open."
   [flow-name]
   (if-let [dir (and (= 1 (swap! active-writer-count inc)) (traces-dir))]
-    (let [^java.nio.file.Path traces (ensure-traces-dir! dir)
-          fname  (str (safe-fname-segment flow-name) "-" (iso-stamp) ".jsonl")
-          ^java.nio.file.Path target (.resolve traces fname)
-          _      (Files/createFile target (make-array FileAttribute 0))
-          _      (write-latest-symlink! traces target)
-          writer (BufferedWriter. (FileWriter. (.toFile target) true))
+    (let [{:keys [^java.nio.file.Path target ^BufferedWriter writer]}
+          (try (new-trace-file! dir flow-name)
+               (catch Throwable e
+                 ;; The caller gets no session, so no close-file-writer!
+                 ;; follows, and a later run must still get its file.
+                 (swap! active-writer-count dec)
+                 (throw e)))
           tap-ch (async/chan (async/sliding-buffer trace-buffer-size))
           abs    (.toString (.toAbsolutePath target))]
       (println (str "[cg.trace] writing events to " abs))
@@ -170,6 +184,9 @@
 (defn close-file-writer! [{:keys [tap-ch]}]
   (swap! active-writer-count #(max 0 (dec %)))
   (when tap-ch
+    ;; Let the trace mult drain the events in flight before the file
+    ;; writer closes.
+    (Thread/sleep 50)
     (untap-trace tap-ch)
     (async/close! tap-ch)))
 
@@ -182,9 +199,6 @@
     (try
       (f)
       (finally
-        ;; Let the trace mult drain the events in flight before the file
-        ;; writer closes.
-        (Thread/sleep 50)
         (close-file-writer! session)))))
 
 ;; The def events light the loader card of a def: the canvas gives the card of

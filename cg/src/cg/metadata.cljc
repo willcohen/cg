@@ -17,7 +17,9 @@
   "Split the content of a .cg file at the ^:cgproj tag into {:code :metadata}.
   :metadata is {} when there is no tag."
   [file-content]
-  (if-let [idx (str/index-of file-content "^:cgproj")]
+  ;; The last tag, because codegen appends it at the end, and a comment or a
+  ;; string of the code can hold the same text.
+  (if-let [idx (str/last-index-of file-content "^:cgproj")]
     (let [code (subs file-content 0 idx)
           metadata-start (+ idx (count "^:cgproj"))
           metadata-str (str/trim (subs file-content metadata-start))

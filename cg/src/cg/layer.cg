@@ -14,12 +14,12 @@
 
 (defn- normalize-crs
   "Change a CRS value to an \"EPSG:N\" string. A string comes back with no
-   change. A GeoJSON named-CRS map, for example
+   change, and an empty string gives nil. A GeoJSON named-CRS map, for example
    {:type \"name\" :properties {:name \"urn:ogc:def:crs:EPSG::3857\"}},
    gives \"EPSG:3857\". Each other shape gives nil."
   [crs]
   (cond
-    (string? crs) crs
+    (string? crs) (when (pos? (count crs)) crs)
     (and (map? crs) (= (:type crs) "name"))
     (let [n (get-in crs [:properties :name])
           m (when (string? n) (re-find #"EPSG::?(\d+)" n))]
@@ -27,10 +27,13 @@
     :else nil))
 
 (defn get-dataset-crs
-  "The CRS of the first geometry of `dataset` as an \"EPSG:N\" string, or
-   nil."
+  "The CRS of `dataset` as an \"EPSG:N\" string, or nil: the CRS of its
+   first geometry, else the tag of tag-crs. A loader on the JS runtime can
+   give geometries with no CRS."
   [dataset]
-  (some-> dataset (ds/rows :as-maps) first :geometry f/get-crs normalize-crs))
+  (when dataset
+    (or (some-> dataset (ds/rows :as-maps) first :geometry f/get-crs normalize-crs)
+        (normalize-crs (:crs (meta dataset))))))
 
 ;; /api/data reads the tag and reprojects its response to 4326. The session
 ;; dataset stays in the analysis CRS.

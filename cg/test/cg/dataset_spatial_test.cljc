@@ -36,6 +36,36 @@
 (defn- indexed-squares []
   (ds/add-spatial-index (two-squares)))
 
+;; Each index is in the metadata of its dataset, so no store keeps it after
+;; the dataset goes.
+(deftest a-dataset-holds-its-index
+  (let [e (first (:spatial (ds/fd-meta (indexed-squares))))]
+    (is (= :geometry (:geometry-column e)))
+    (is (some? (:tree e)))))
+
+(deftest a-select-with-no-index-skips-a-row-with-no-geometry
+  (let [d (ds/maps->dataset [{:id 1 :geometry (square 0 10)} {:id 2 :geometry nil}])]
+    (is (= [1] (ids (ds/select-intersects d (feature/point 5 5)))))
+    (is (= [1] (ids (ds/select-contains d (feature/point 5 5)))))
+    (is (= [1] (ids (ds/select-within d (feature/polygon [[-5 -5] [50 -5] [50 50] [-5 50] [-5 -5]])))))))
+
+(deftest a-select-with-no-hit-keeps-the-columns
+  (doseq [d [(two-squares) (indexed-squares)]]
+    (let [r (ds/select-intersects d (feature/point 500 500))]
+      (is (= 0 (ds/row-count r)))
+      (is (= (count (ds/column-names d)) (count (ds/column-names r)))))))
+
+(deftest concat-takes-indexed-datasets
+  (is (= [1 2 1 2] (ids (ds/concat (indexed-squares) (indexed-squares))))))
+
+(deftest a-new-geometry-column-drops-its-index
+  (let [far (fn [gs] (mapv (fn [_] (square 1000 10)) gs))]
+    (doseq [[label d] [["update-column" (ds/update-column (indexed-squares) :geometry far)]
+                       ["add-or-update-column" (ds/add-or-update-column (indexed-squares) :geometry (far [1 2]))]]]
+      (testing label
+        (is (= [1 2] (ids (ds/select-intersects d (feature/point 1005 5)))))
+        (is (false? (ds/has-spatial-index? d)))))))
+
 (deftest query-spatial-index-gives-the-payloads-whose-envelopes-meet
   (let [envelope-of #(geo/geometry-get-envelope-internal (feature/point % 5))]
     (is (= 1 (count (ds/query-spatial-index (indexed-squares) (envelope-of 5) :geometry))))
@@ -117,26 +147,27 @@
   (is (false? (ds/has-spatial-index? (ds/add-spatial-index (swapped-squares) :footprint)))
       "an index on another column only"))
 
-;; The JS runtime keeps one index for each dataset.
-#?(:clj
-   (deftest two-indexed-geometry-columns
-     (let [d (-> (swapped-squares)
-                 (ds/add-spatial-index :geometry :geometry-id)
-                 (ds/add-spatial-index :footprint :footprint-id))]
-       (is (= [1] (ids (ds/select-intersects d (feature/point 5 5) :geometry))))
-       (is (= [2] (ids (ds/select-intersects d (feature/point 5 5) :footprint)))
-           "the select uses the index of its own column")
-       (is (true? (ds/has-spatial-index? d)))
-       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"more than one spatial index"
-                             (ds/get-spatial-index d))
-           "the 1-arity cannot choose an index")
-       (is (thrown-with-msg? clojure.lang.ExceptionInfo #"uses the id column :geometry-id"
-                             (ds/add-spatial-index d :footprint :geometry-id))
-           "a second index cannot take the ids of another index")
-       (let [m (ds/map-geometry d identity {:geometry-column :footprint})]
-         (is (= [2] (ids (ds/select-intersects m (feature/point 5 5) :footprint))))
-         (is (= :footprint-id (:indexed-id-column (ds/get-spatial-index m :footprint)))
-             "the new index keeps the id column of the old one")))))
+(deftest two-indexed-geometry-columns
+  (let [d (-> (swapped-squares)
+              (ds/add-spatial-index :geometry :geometry-id)
+              (ds/add-spatial-index :footprint :footprint-id))]
+    (is (= [1] (ids (ds/select-intersects d (feature/point 5 5) :geometry))))
+    (is (= [2] (ids (ds/select-intersects d (feature/point 5 5) :footprint)))
+        "the select uses the index of its own column")
+    (is (true? (ds/has-spatial-index? d)))
+    #?(:clj (is (thrown-with-msg? clojure.lang.ExceptionInfo #"more than one spatial index"
+                                  (ds/get-spatial-index d))
+                "the 1-arity cannot choose an index"))
+    (is (re-find #"uses the id column geometry-id"
+                 (str (try (ds/add-spatial-index d :footprint :geometry-id) nil
+                           (catch #?(:clj Exception :cljs :default) e (ex-message e)))))
+        "a second index cannot take the ids of another index")
+    (let [m (ds/map-geometry d identity {:geometry-column :footprint})]
+      (is (= [2] (ids (ds/select-intersects m (feature/point 5 5) :footprint))))
+      (is (true? (ds/has-spatial-index? m :footprint)) "the index is built again")
+      (is (true? (ds/has-spatial-index? m :geometry)) "the index of the other column stays")
+      #?(:clj (is (= :footprint-id (:indexed-id-column (ds/get-spatial-index m :footprint)))
+                  "the new index keeps the id column of the old one")))))
 
 (deftest map-geometry-on-an-indexed-dataset
   (let [moved (ds/map-geometry (indexed-squares) (fn [_] (square 1000 10)))]
@@ -144,7 +175,14 @@
     (is (true? (ds/intersects-any? moved (feature/point 1005 5)))
         "the new geometries answer")
     (is (false? (ds/intersects-any? moved (feature/point 5 5)))
-        "the index of the old geometries does not answer")))
+        "the index of the old geometries does not answer")
+    (is (true? (ds/has-spatial-index? moved)) "the index is built again")))
+
+
+(deftest one-scalar-property-is-a-flat-property
+  (let [p (feature/point 1 2)]
+    (is (= {:area 3} (feature/properties {:geometry p :area 3})))
+    (is (= {:name "Main St"} (feature/properties {:geometry p :name "Main St"})))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))

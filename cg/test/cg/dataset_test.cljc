@@ -10,14 +10,18 @@
    cg.dataset.agg-test), and cg.run/when-row with the cg.macros
    parse-operation-form hook."
   #?(:clj (:require [clojure.test :refer [deftest is testing]]
+                    [clojure.string :as str]
                     [cg.dataset :as dataset]
                     [cg.feature :as f]
+                    [cg.io :as io]
                     [cg.run :as run]
                     [cg.macros :as macros]
                     [charred.api :as charred])
      :cljs (:require [cljs.test :refer [deftest is testing]]
+                     [clojure.string :as str]
                      ["../../src/cg/dataset.mjs" :as dataset]
                      ["../../src/cg/feature.mjs" :as f]
+                     ["../../src/cg/io.mjs" :as io]
                      ["../../src/cg/run.mjs" :as run]
                      ["./wasmts_setup.mjs" :refer [init_wasmts_BANG_]]
                      ["./test_runner.mjs" :refer [run_tests_and_exit_BANG_]])))
@@ -58,6 +62,23 @@
              (is (= "origin" (get-in feat ["properties" ":name"])))
              (is (= "Point" (get-in feat ["geometry" "type"])))))
          (finally (.delete tmp))))))
+
+#?(:clj
+   (deftest ensure-dataset-keeps-the-token-off-the-disk-and-out-of-the-error
+     (let [dir (str (java.nio.file.Files/createTempDirectory
+                     "cg-ensure" (make-array java.nio.file.attribute.FileAttribute 0)))
+           spec {:url "https://example.invalid/arcgis/rest/services/x/FeatureServer/0"
+                 :opts {:auth {:token "s3cret"}} :cache-dir dir}]
+       (with-redefs [dataset/load-gdal! (fn [& _] (dataset/->dataset {:geometry [(f/point 0 0)] :n [1]}))]
+         (dataset/ensure-dataset spec))
+       (doseq [^java.io.File file (file-seq (java.io.File. dir))
+               :when (.isFile file)]
+         (is (not (str/includes? (slurp file) "s3cret")) (.getName file)))
+       (with-redefs [dataset/load-gdal! (fn [& _] (dataset/->dataset {:geometry [] :n []}))]
+         (let [e (try (dataset/ensure-dataset (assoc spec :refresh? true)) nil
+                      (catch clojure.lang.ExceptionInfo e e))]
+           (is (some? e))
+           (is (not (str/includes? (pr-str (ex-data e)) "s3cret"))))))))
 
 (deftest geojson-drops-non-scalar-properties
   (testing "dataset->geojson-string keeps scalar property columns and drops
@@ -103,6 +124,11 @@
            dsi   (dataset/add-spatial-index ds :geometry)]
        (is (= 2 (dataset/row-count (dataset/select-intersects ds probe :geometry))))
        (is (= 2 (dataset/row-count (dataset/select-intersects dsi probe :geometry)))))))
+
+#?(:clj
+   (deftest a-symbol-resolves-as-the-keyword-does
+     (is (some? (run/resolve-operation 'geo/buffer)))
+     (is (= (run/resolve-operation :geo/buffer) (run/resolve-operation 'geo/buffer)))))
 
 (deftest when-row-resolves-via-run
   (is (some? (run/resolve-operation "when-row")))
@@ -274,22 +300,26 @@
          (is (= 3 (:rows (get by-zone "A"))))
          (is (= 2 (:rows (get by-zone "B"))))))))
 
-(deftest aggregate-rejects-non-grouped-input
-  (is (thrown-with-msg?
-       #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-       #"partition-by-shaped"
-       (run/aggregate (dataset/->dataset {:area [1 2 3]})
-                      {:total {:op :sum :over :area}}))))
+;; The reducers are JVM only, and a JS aggregate throws at once
+;; (run_test.cljc, an-aggregate-rung-fails-at-once-on-js).
+#?(:clj
+   (deftest aggregate-rejects-non-grouped-input
+     (is (thrown-with-msg?
+          clojure.lang.ExceptionInfo
+          #"partition-by-shaped"
+          (run/aggregate (dataset/->dataset {:area [1 2 3]})
+                         {:total {:op :sum :over :area}})))))
 
-(deftest aggregate-rejects-non-reducer-op
-  (let [grouped (dataset/partition-by
-                 (dataset/->dataset {:zone ["A"] :area [1]})
-                 :zone)]
-    (is (thrown-with-msg?
-         #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
-         #"does not resolve to a registered reducer"
-         (run/aggregate grouped
-                        {:total {:op :sumz :over :area}})))))
+#?(:clj
+   (deftest aggregate-rejects-non-reducer-op
+     (let [grouped (dataset/partition-by
+                    (dataset/->dataset {:zone ["A"] :area [1]})
+                    :zone)]
+       (is (thrown-with-msg?
+            clojure.lang.ExceptionInfo
+            #"does not resolve to a registered reducer"
+            (run/aggregate grouped
+                           {:total {:op :sumz :over :area}}))))))
 
 #?(:clj
    (deftest aggregate-handles-mean-min-max
@@ -481,6 +511,41 @@
 (deftest json-round-trips-through-a-string
   (is (= {:zone "R1" :area [3 1]}
          (dataset/read-json (dataset/write-json {:zone "R1" :area [3 1]})))))
+
+
+(deftest a-missing-column-is-empty
+  (is (= [] (dataset/column (dataset/->dataset {:a [1 2]}) :zz))))
+
+(deftest rows-as-seqs-gives-the-values-of-each-row
+  (is (= [[1 "x"] [2 "y"]]
+         (mapv vec (dataset/rows (dataset/->dataset {:a [1 2] :b ["x" "y"]}) :as-seqs)))))
+
+(deftest geojson-keeps-a-property-that-the-first-feature-lacks
+  (let [gj (str "{\"type\":\"FeatureCollection\",\"features\":["
+                "{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[0,0]},\"properties\":{\"a\":1}},"
+                "{\"type\":\"Feature\",\"geometry\":{\"type\":\"Point\",\"coordinates\":[1,1]},\"properties\":{\"a\":2,\"b\":3}}]}")]
+    (is (dataset/has-column? (dataset/geojson->dataset gj false) :b))))
+
+(deftest an-updated-column-keeps-its-place
+  (is (= ["a" "b"]
+         (mapv name (dataset/column-names
+                     (dataset/add-or-update-column (dataset/->dataset {:a [1 2] :b [3 4]}) :a [5 6]))))))
+
+(deftest an-ordered-filter-drops-a-nil-cell
+  (let [d (dataset/maps->dataset [{:x 1} {:x nil} {:x 9}])]
+    (is (= 1 (dataset/row-count (dataset/filter d :x :lt 5))))
+    (is (= 1 (dataset/row-count (dataset/filter d :x :gt 5))))))
+
+(defn- geojson-of [wkt]
+  (dataset/dataset->geojson-string (dataset/maps->dataset [{:id 1 :geometry (io/read-wkt wkt)}])))
+
+(deftest an-empty-point-writes-empty-coordinates
+  (is (str/includes? (geojson-of "POINT EMPTY") "\"coordinates\":[]")))
+
+(deftest a-geometry-collection-writes-its-geometries
+  (let [gj (geojson-of "GEOMETRYCOLLECTION (POINT (0 0), LINESTRING (0 0, 1 1))")]
+    (is (str/includes? gj "\"type\":\"GeometryCollection\"") gj)
+    (is (str/includes? gj "\"type\":\"LineString\"") gj)))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (dataset/init-arquero!)))

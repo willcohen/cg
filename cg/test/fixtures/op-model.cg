@@ -1,0 +1,11 @@
+;; A file with an ^:op defn and a model. The node CLI must load the parser
+;; for show-model, generate and validate of this file.
+(require '[cg.dataset :as ds])
+(require '[cg.feature :as f])
+(require '[cg.geo :as geo])
+(require '[cg.macros :refer [table->]])
+
+(defn ^:op grow [^:row row] (assoc row :g 1))
+
+(def shapes (ds/->dataset {:geometry [(f/point 0 0)] :name ["a"]}))
+(def buffered (table-> :shapes (geo/buffer 1.0)))

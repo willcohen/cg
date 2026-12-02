@@ -69,6 +69,14 @@
                    "(table-> :input (when-row {:has-column? :nope} (ds/head 1)))"))
          #(is (= 2 (row-count %)) "pass-through -> 2 rows")))
 
+;; A local of the code around the rung is its value in the body, on both
+;; runtimes.
+(deftest a-local-in-a-when-row-body-is-its-value
+  (after #?(:clj (let [n 1] (run-jvm (table-> :input (when-row {:has-column? :n} (ds/head n)))))
+            :cljs (when-row-result
+                   "(let [n 1] (table-> :input (when-row {:has-column? :n} (ds/head n))))"))
+         #(is (= 1 (row-count %)) "head n with n 1 -> 1 row")))
+
 (deftest a-qualified-head-is-a-when-row
   (after #?(:clj (run-jvm (table-> :input (cg.run/when-row {:has-column? :n} (ds/head 1))))
             :cljs (when-row-result

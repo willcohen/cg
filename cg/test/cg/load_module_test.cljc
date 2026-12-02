@@ -12,7 +12,7 @@
 ;; The module's op also runs as a rung under its module's alias, as
 ;; parcel.cg's ops do in the zoning chain.
 (ns cg.load-module-test
-  #?(:clj (:require [clojure.test :refer [deftest is testing]]
+  #?(:clj (:require [clojure.test :refer [deftest is testing use-fixtures]]
                     [cg.run :as run]
                     [cg.geo :as geo]
                     [cg.feature :as feature]
@@ -109,6 +109,27 @@
              (check-hash! h)
              #?(:clj (is (= "214a0400" h) "the JVM hash of this key"))))))
 
+#?(:clj
+   (deftest prune-stale-keeps-the-files-of-a-longer-layer-name
+     (let [dir (str (Files/createTempDirectory "cg-prune" (make-array FileAttribute 0)))
+           names ["p-zoning-aaaaaaaa.gpkg" "p-zoning-cccccccc.gpkg" "p-zoning-overlay-bbbbbbbb.gpkg"]]
+       (doseq [n names] (spit (str dir "/" n) ""))
+       (run/load-module "src/cg/cache.cg")
+       (run/eval-cg (str "(require '[cg.cache :as cache]) (cache/prune-stale! "
+                         (pr-str dir) " \"p-zoning-\" \"cccccccc\")"))
+       (is (= #{"p-zoning-cccccccc.gpkg" "p-zoning-overlay-bbbbbbbb.gpkg"}
+              (set (.list (java.io.File. dir))))))))
+
+(def ^:private aliased "test/fixtures/modules/mod_alias.cg")
+
+(deftest a-rung-head-uses-an-alias-of-the-module-ns-form
+  (-> (after (run/load-module aliased)
+             (fn [_]
+               (run/run-model (run/eval-cg "(require '[test.mod-alias :as ma]) ma/grown")
+                              {:pts (run/eval-cg "(require '[test.mod-alias :as ma]) ma/pts")}
+                              {:timeout-ms 20000})))
+      (after (fn [r] (is (= 1 (count r)) (pr-str r))))))
+
 ;; A module's ns name may carry metadata; the name is the symbol after
 ;; it.
 (def ^:private marked "test/fixtures/modules/mod_marked.cg")
@@ -142,6 +163,21 @@
   #?(:clj (doseq [^File f (reverse (file-seq (File. ^String dir)))] (.delete f))
      :cljs (fs/rmSync dir #js {:recursive true :force true})))
 
+(def ^:private made-dirs (atom []))
+
+(defn- temp-dir!
+  "A new folder from temp-dir, which delete-temp-dirs! deletes at the end of
+   the suite, also after a test that fails or stops the suite."
+  []
+  (let [d (temp-dir)]
+    (swap! made-dirs conj d)
+    d))
+
+(defn- delete-temp-dirs! []
+  (run! delete-dir! @made-dirs))
+
+#?(:clj (use-fixtures :once (fn [t] (try (t) (finally (delete-temp-dirs!))))))
+
 ;; On Node, a path that is not a file from the working folder loads from the
 ;; cg package, two folders above src/cg/run.mjs.
 #?(:cljs
@@ -158,7 +194,7 @@
 ;; A module that fails to load must run again on the next load: when its
 ;; dep is missing, and when its text does not compile.
 (deftest a-module-that-fails-on-a-missing-dep-loads-again
-  (let [dir (temp-dir)
+  (let [dir (temp-dir!)
         user (str dir "/user.cg")
         dep (str dir "/dep.cg")]
     (util/write-file! user (str "(ns test.mod-late-user (:require [cg.run :as run]))\n"
@@ -170,12 +206,10 @@
              (util/write-file! dep "(ns test.mod-late-dep)\n")
              (after (run/load-module user)
                     (fn [_]
-                      (is (= 1 (run/eval-cg "(require '[test.mod-late-user :as u]) u/ran")))
-                      (delete-dir! dir)))))))
+                      (is (= 1 (run/eval-cg "(require '[test.mod-late-user :as u]) u/ran")))))))))
 
 (deftest a-module-that-does-not-compile-loads-again
-  (let [dir (temp-dir)
-        bad (str dir "/bad.cg")]
+  (let [bad (str (temp-dir!) "/bad.cg")]
     (util/write-file! bad "(ns test.mod-bad)\n(def fixed 1\n")
     (after (error-message #(run/load-module bad))
            (fn [msg]
@@ -183,9 +217,55 @@
              (util/write-file! bad "(ns test.mod-bad)\n(def fixed 2)\n")
              (after (run/load-module bad)
                     (fn [_]
-                      (is (= 2 (run/eval-cg "(require '[test.mod-bad :as b]) b/fixed")))
-                      (delete-dir! dir)))))))
+                      (is (= 2 (run/eval-cg "(require '[test.mod-bad :as b]) b/fixed")))))))))
+
+;; The JVM runs no load-module form in a comment, a #_ form or a (comment ...)
+;; form, so JS reads no file for one.
+(def ^:private dead-loads
+  (str ";; (run/load-module \"no/such/a.cg\")\n"
+       "#_(run/load-module \"no/such/b.cg\")\n"
+       "(comment (run/load-module \"no/such/c.cg\"))\n"))
+
+(deftest a-module-reads-no-file-for-a-load-that-cannot-run
+  (let [user (str (temp-dir!) "/user.cg")]
+    (util/write-file! user (str "(ns test.mod-dead-loads (:require [cg.run :as run]))\n"
+                                dead-loads
+                                "(def ran 1)\n"))
+    (after (run/load-module user)
+           (fn [_]
+             (is (= 1 (run/eval-cg "(require '[test.mod-dead-loads :as u]) u/ran")))))))
+
+(deftest a-run-reads-no-file-for-a-load-that-cannot-run
+  (after (run/run-file (str "(require '[cg.run :as run])\n"
+                            "(require '[cg.feature :as f])\n"
+                            "(require '[cg.geo :as geo])\n"
+                            "(require '[cg.macros :refer [item->]])\n"
+                            dead-loads
+                            "(def pts [(f/point 0 0)])\n"
+                            "(def m (item-> :pts (geo/buffer 1)))"))
+         #(is (= "m" (:model %)))))
+
+
+#?(:cljs
+   (def ^:private reload-text
+     (atom "(ns test.reload)\n(set! (.-cgReloadProbe js/globalThis) 1)\n")))
+
+#?(:cljs
+   (deftest an-edited-module-loads-again
+     (run/set-module-reader! (fn [_] @reload-text))
+     (after (-> (run/load-module "mem/reload.cg")
+                (.then (fn [_]
+                         (reset! reload-text "(ns test.reload)\n(set! (.-cgReloadProbe js/globalThis) 2)\n")
+                         (run/load-module "mem/reload.cg")))
+                (.finally (fn [] (run/set-module-reader! nil))))
+            (fn [_] (is (= 2 (.-cgReloadProbe js/globalThis)))))))
+
+;; A module can pick the path of its dep at run time. The JS runtime must wait
+;; for that load too, or the defs of the dep read as undefined.
+(deftest a-module-path-can-be-any-form
+  (after (run/load-module "test/fixtures/modules/mod_expr_user.cg")
+         (fn [_] (is (= 7 (run/eval-cg "(require '[test.mod-expr-user :as u]) u/got"))))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (parser/init! nil)))
-             (.then (fn [_] (run_tests_and_exit_BANG_ "cg.load-module-test")))))
+             (.then (fn [_] (run_tests_and_exit_BANG_ delete-temp-dirs! "cg.load-module-test")))))

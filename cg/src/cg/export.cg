@@ -59,11 +59,19 @@
    and take the order of `order-spec` (see column-order)."
   [rows out-prefix layer-name order-spec]
   (let [;; :indexed-id is bookkeeping of the spatial index, not a row
-        ;; attribute. `name` matches its keyword and its string spelling: a
-        ;; cached row has string column names.
+        ;; attribute. :fid is the feature id of the read in
+        ;; cg.io/load-source. The GeoPackage driver takes a fid column as
+        ;; the feature id, which must be unique, and the rows of two reads
+        ;; can have the same :fid. Then the export drops :fid. `name`
+        ;; matches the keyword and the string spelling: a cached row has
+        ;; string column names.
+        fids    (keep #(or (get % :fid) (get % "fid")) rows)
+        dropped (if (= (count fids) (count (set fids)))
+                  #{"indexed-id"}
+                  #{"indexed-id" "fid"})
         clean (mapv (fn [r]
                       (reduce-kv (fn [m k v]
-                                   (if (= "indexed-id" (name k))
+                                   (if (contains? dropped (name k))
                                      m
                                      (assoc m (if (= (name k) "geometry")
                                                 :geometry

@@ -78,7 +78,7 @@
                              "(table-> :pts (ds/transform-crs \"EPSG:4326\" \"EPSG:3857\"))"))))
 
 (deftest list-models-names-a-group-op
-  (is (= [:dataset/transform-crs]
+  (is (= [:ds/transform-crs]
          (:operations (first (introspect/list-models {"m" (transform-crs-model)}))))))
 
 ;; The node CLI gets each model of a file by its name. A command gives 0 or

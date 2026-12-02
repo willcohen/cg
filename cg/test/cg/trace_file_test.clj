@@ -57,6 +57,20 @@
                  (.getCanonicalPath (.toFile (.getParent ^java.nio.file.Path (:path session))))))
           (is (contains? (file-names dir) "latest.jsonl")))))))
 
+(deftest a-folder-that-cannot-be-made-leaves-the-next-run-a-file
+  (let [dir (.toFile (Files/createTempDirectory "cg-trace-file-test"
+                                                (make-array FileAttribute 0)))
+        blocker (io/file dir "a-file")]
+    (spit blocker "")
+    (with-system-property "cg.trace.dir" (.getPath (io/file blocker "traces"))
+      (fn []
+        (is (thrown? Exception (trace/open-file-writer! "trace-file-test")))))
+    (with-system-property "cg.trace.dir" (.getPath dir)
+      (fn []
+        (let [session (trace/open-file-writer! "trace-file-test")]
+          (trace/close-file-writer! session)
+          (is (some? (:path session))))))))
+
 (defn- pbf-fixture ^bytes [nm]
   (Files/readAllBytes (.toPath (io/file (io/resource (str "data/featureserver-pbf/" nm ".pbf"))))))
 

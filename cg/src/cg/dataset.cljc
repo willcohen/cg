@@ -34,7 +34,7 @@
 
 #?(:clj (set! *warn-on-reflection* true))
 
-#?(:clj (declare add-spatial-index))
+(declare add-spatial-index)
 #?(:cljs (declare add-column column unwrap-dataset))
 
 (defn stage!
@@ -148,7 +148,7 @@
   ([dataset]
    (rows dataset :as-maps))
   ([dataset fmt]
-   #?(:clj (ds/rows dataset fmt)
+   #?(:clj (if (= fmt :as-seqs) (ds/rowvecs dataset) (ds/rows dataset))
       :cljs
       ;; Under squint the plain JS objects of .objects() are Clojure maps.
       (let [raw-ds (unwrap-dataset dataset)
@@ -211,10 +211,12 @@
           "in"            (contains? (set value) v)
           ("equals" "=")  (= v value)
           ("not-equals" "not=") (not= v value)
-          ("lt" "<")      (< v value)
-          ("gt" ">")      (> v value)
-          ("lte" "<=")    (<= v value)
-          ("gte" ">=")    (>= v value)
+          ;; A nil cell matches no order: the JVM < throws on nil, and JS
+          ;; reads null as 0.
+          ("lt" "<")      (and (some? v) (< v value))
+          ("gt" ">")      (and (some? v) (> v value))
+          ("lte" "<=")    (and (some? v) (<= v value))
+          ("gte" ">=")    (and (some? v) (>= v value))
           "some?"         (some? v)
           "nil?"          (nil? v)
           "matches-regex" (boolean (re-find (re-pattern (str value)) (str v)))
@@ -288,7 +290,7 @@
                                (feature/set-crs geometry crs)
                                (assoc (:properties f) :geometry geometry)))
                            features)]
-        (->dataset (rows->column-map (keys (first row-maps)) row-maps))))))
+        (->dataset (rows->column-map (distinct (mapcat keys row-maps)) row-maps))))))
 
 #?(:clj
    (defn- rows-result->dataset
@@ -452,18 +454,20 @@
        (when (or refresh? (not (.exists data)) (not (.exists sidecar)))
          (.mkdirs dir)
          (let [label   (str "fetch " (cio/source-label url))
+               ;; The token of :auth must go to no file and to no error.
+               shown   (dissoc opts :auth)
                _       (stage! label "start")
                fetched (apply load-gdal! url (mapcat identity opts))
                _       (stage! label "done" (ds/row-count fetched))
                _       (when (zero? (ds/row-count fetched))
                          (throw (ex-info (str "cg.dataset/ensure-dataset: fetch returned 0 rows"
                                               " (bad :where / wrong layer / auth?): " url)
-                                         {:url url :opts opts :version version})))
+                                         {:url url :opts shown :version version})))
                crs     (some #(when % (feature/get-crs %)) (fetched :geometry))
                cached  (loader-cols->cache fetched)]
            (write-geojson-cache! cached (.getPath data))
            (util/write-edn! (.getPath sidecar)
-                            {:url url :opts opts :version version
+                            {:url url :opts shown :version version
                              :crs crs
                              :columns (vec (ds/column-names cached))
                              :row-count (ds/row-count fetched)
@@ -489,12 +493,13 @@
                                                :resultRecordCount (:result-record-count opts)
                                                :extraParams (:extra-params opts)
                                                :clipExtent (:clip-extent opts)
+                                               :auth (:auth opts)
                                                :onPage (fn [n] (stage! label "progress" n))}))]
        (stage! label "done" (row-count fetched))
        (when (zero? (row-count fetched))
          (throw (ex-info (str "cg.dataset/ensure-dataset: fetch returned 0 rows"
                               " (bad :where / wrong layer / auth?): " url)
-                         {:url url :opts opts :version version})))
+                         {:url url :opts (dissoc opts :auth) :version version})))
        fetched)))
 
 #?(:cljs
@@ -603,9 +608,11 @@
   [dataset col-name]
   #?(:clj (vec (get dataset col-name))
      :cljs (let [raw-ds (unwrap-dataset dataset)
-                 col-str (str col-name)
-                 arr (.array raw-ds col-str)]
-             (vec arr))))
+                 col-str (str col-name)]
+             ;; The JVM gives [] for a missing column, and arquero throws.
+             (if (.column raw-ds col-str)
+               (vec (.array raw-ds col-str))
+               []))))
 
 (defn select-columns [dataset col-names]
   #?(:clj (ds/select-columns dataset col-names)
@@ -620,10 +627,19 @@
      :cljs
      (.reify (unwrap-dataset dataset) (vec indices))))
 
+#?(:clj
+   (defn- drop-index
+     "`ds` with no spatial index on `col`, whose geometries change. On JS a
+      changed column gives a table with no index."
+     [ds col]
+     (if (some #(= col (:geometry-column %)) (:spatial (meta ds)))
+       (vary-meta ds update :spatial #(into [] (remove (fn [e] (= col (:geometry-column e)))) %))
+       ds)))
+
 (defn add-column
   "Adds column `col-name` with the vector `values`, one value per row."
   [dataset col-name values]
-  #?(:clj (assoc dataset col-name values)
+  #?(:clj (drop-index (assoc dataset col-name values) col-name)
      :cljs (let [raw-ds (unwrap-dataset dataset)
                  col-str (str col-name)
                  new-col-table (.table (ensure-arquero!)
@@ -634,22 +650,15 @@
   "Applies `f` to the vector of column `col-name` and stores the vector that
    `f` returns."
   [dataset col-name f]
-  #?(:clj (ds/update-column dataset col-name f)
+  #?(:clj (drop-index (ds/update-column dataset col-name f) col-name)
      :cljs (let [raw-ds (unwrap-dataset dataset)
-                 col-str (str col-name)
-                 current-values (column raw-ds col-name)
-                 new-values (f current-values)
-                 others (.filter (.columnNames raw-ds) (fn [c] (not= c col-str)))
-                 new-col-table (.table (ensure-arquero!)
-                                       {col-str (to-array new-values)})]
-             ;; arquero gives a table with no columns 0 rows, and assign
-             ;; refuses a column of another length.
-             (if (zero? (.-length others))
-               new-col-table
-               (.assign (.select raw-ds others) new-col-table)))))
+                 new-values (f (column raw-ds col-name))]
+             ;; assign keeps the place of a column that the table has.
+             (.assign raw-ds (.table (ensure-arquero!)
+                                     {(str col-name) (to-array new-values)})))))
 
 (defn add-or-update-column [dataset col-name values]
-  #?(:clj (ds/add-or-update-column dataset col-name values)
+  #?(:clj (drop-index (ds/add-or-update-column dataset col-name values) col-name)
      :cljs (if (has-column? dataset col-name)
              (update-column dataset col-name (constantly values))
              (add-column dataset col-name values))))
@@ -667,7 +676,7 @@
   "Concatenates the rows of datasets that have the same columns."
   [datasets]
   #?(:clj (apply ds/concat-copying datasets)
-     :cljs (let [as (to-array datasets)]
+     :cljs (let [as (to-array (map unwrap-dataset datasets))]
              (.reduce (.slice as 1)
                       (fn [acc ds] (.concat acc ds))
                       (aget as 0)))))
@@ -872,6 +881,21 @@
      :cljs (when (wrapped-dataset? wrapped)
              (.-metadata wrapped))))
 
+(defn- check-id-column!
+  "Throws when the index of another column of `ds` uses `id-col`, because
+   the new ids would replace its ids."
+  [ds geom-col id-col]
+  (when-let [other (some #(when (and (= id-col (:indexed-id-column %))
+                                     (not= geom-col (:geometry-column %)))
+                            (:geometry-column %))
+                         (:spatial (fd-meta ds)))]
+    (throw (ex-info (str "The spatial index of " (name other) " uses the id column "
+                         (name id-col) ". Give the index of " (name geom-col)
+                         " another id column.")
+                    {:geometry-column geom-col
+                     :indexed-id-column id-col
+                     :other-geometry-column other}))))
+
 (defn wrap-dataset
   "Wraps a dataset in a FlowDataset with `metadata`. Returns a FlowDataset
    input unchanged."
@@ -1036,13 +1060,8 @@
             (throw (ex-info "The dataset has more than one spatial index. Give the geometry column."
                             {:geometry-columns (mapv :geometry-column s)})))))
        ([ds geom-column]
-        (let [i (first (clojure.core/filter #(= (:geometry-column %) geom-column)
-                                            (get-spatial-indices ds)))]
-          (when (and (some? (:spatial-index-uuid i))
-                     (= HPRtree
-                        (type (get @dataset-context-store
-                                   (:spatial-index-uuid i)))))
-            i))))
+        (first (clojure.core/filter #(= (:geometry-column %) geom-column)
+                                    (get-spatial-indices ds)))))
 
      (defn has-spatial-index?
        "True when `ds` has an index on `geom-column` (default :geometry, as
@@ -1075,28 +1094,16 @@
 
      (defn add-spatial-index
        "Builds an HPRtree index on `geom-column` (default :geometry). Returns the
-        dataset with `indexed-id-column` (default :indexed-id) and :spatial
-        metadata that refers to the index. It replaces an index on
-        `geom-column`. It throws when the index of another column uses
-        `indexed-id-column`."
+        dataset with `indexed-id-column` (default :indexed-id) and the index in
+        its :spatial metadata. It replaces an index on `geom-column`. It throws
+        when the index of another column uses `indexed-id-column`."
        ([ds]
         (add-spatial-index ds :geometry))
        ([ds geom-column]
         (add-spatial-index ds geom-column :indexed-id))
        ([ds geom-column indexed-id-column]
-        (when-let [other (some #(when (and (= indexed-id-column (:indexed-id-column %))
-                                          (not= geom-column (:geometry-column %)))
-                                  (:geometry-column %))
-                               (:spatial (meta ds)))]
-          ;; The new ids would replace the ids of the other index.
-          (throw (ex-info (str "The spatial index of " other " uses the id column "
-                               indexed-id-column ". Give the index of " geom-column
-                               " another id column.")
-                          {:geometry-column geom-column
-                           :indexed-id-column indexed-id-column
-                           :other-geometry-column other})))
-        (let [idx-id (random-uuid)
-              n-rows (ds/row-count ds)
+        (check-id-column! ds geom-column indexed-id-column)
+        (let [n-rows (ds/row-count ds)
               _ (stage! index-label "start" 0 n-rows)
               index (HPRtree.)
               rows (ds/rows ds :as-maps)
@@ -1109,7 +1116,6 @@
                                {indexed-id-column id
                                 :prepared-geometry (as-prepared featurelike)}))))
               ds-with-id (ds/add-or-update-column ds indexed-id-column indexed-id-vec)]
-          (swap! dataset-context-store assoc idx-id index)
           (stage! index-label "done" n-rows n-rows)
           ;; get-spatial-index reads the first entry of a column. Remove the
           ;; entry of the old index, or a reindex answers with old geometries.
@@ -1117,15 +1123,14 @@
                      :spatial (conj (into []
                                           (remove #(= geom-column (:geometry-column %)))
                                           (:spatial (meta ds-with-id)))
-                                    {:spatial-index-uuid idx-id
+                                    {:tree index
                                      :geometry-column geom-column
                                      :indexed-id-column indexed-id-column})))))
 
      (defn query-spatial-index
        "Returns the index payloads whose envelopes meet `envelope`."
        [dataset envelope geom-column]
-       (let [^HPRtree idx (get @dataset-context-store
-                               (:spatial-index-uuid (get-spatial-index dataset geom-column)))]
+       (let [^HPRtree idx (:tree (get-spatial-index dataset geom-column))]
          (.query idx envelope)))
 
      (defn ds-featurelike-columns
@@ -1198,7 +1203,9 @@
             (ds/filter-column dataset id-column uuids))
           (let [g (feature/to-jts featurelike)
                 bool-col (keyword (.toString ^java.util.UUID (random-uuid)))
-                de-9im-fn (fn [row] {bool-col (de-9im-operation (row geom-column) g)})]
+                de-9im-fn (fn [row]
+                            (let [fg (row geom-column)]
+                              {bool-col (and (some? fg) (de-9im-operation fg g))}))]
             (warn-once-no-index! dataset geom-column)
             (-> (tc/select-rows (ds/row-map dataset de-9im-fn) (comp true? bool-col))
                 (ds/drop-columns [bool-col]))))))
@@ -1224,7 +1231,7 @@
        ([dataset] (index-candidates-fn dataset :geometry))
        ([dataset geom-column]
         (if-let [idx (get-spatial-index dataset geom-column)]
-          (let [^HPRtree tree (get @dataset-context-store (:spatial-index-uuid idx))]
+          (let [^HPRtree tree (:tree idx)]
             (fn [featurelike]
               (.query tree (.getEnvelopeInternal ^Geometry (feature/to-jts featurelike)))))
           (do (warn-once-no-index! dataset geom-column) nil))))
@@ -1399,23 +1406,20 @@
 
    :cljs
    (do
-     (defn- index-context-id
-       "The context id of the index of `dataset` on `geom-column`, or nil."
+     (defn- index-of
+       "The :spatial entry of the index of `dataset` on `geom-column`, or nil."
        [dataset geom-column]
-       (let [m (fd-meta dataset)]
-         (when (= geom-column (get-in m [:spatial :geometry-column]))
-           (get-in m [:spatial :context-id]))))
+       (some #(when (= geom-column (:geometry-column %)) %) (:spatial (fd-meta dataset))))
 
      (defn select-intersects
-       "Selects the rows whose geometry intersects `query-geom`.
-        opts: :geom-column (default :geometry)."
+       "Selects the rows whose geometry in `geom-col` (default :geometry)
+        intersects `query-geom`."
        ([dataset query-geom]
-        (select-intersects dataset query-geom {}))
-       ([dataset query-geom opts]
-        (let [geom-col (get opts :geom-column :geometry)
-              query-env (get-envelope-internal query-geom)
-              matching-indices (if-let [ctx-id (index-context-id dataset geom-col)]
-                                 (->> (query-context-index ctx-id query-env)
+        (select-intersects dataset query-geom :geometry))
+       ([dataset query-geom geom-col]
+        (let [query-env (get-envelope-internal query-geom)
+              matching-indices (if-let [idx (index-of dataset geom-col)]
+                                 (->> (strtree-query (:tree idx) query-env)
                                       (keep (fn [hit]
                                               (when (geo/intersects? (:geometry hit) query-geom)
                                                 (:row-idx hit))))
@@ -1427,76 +1431,95 @@
                                                (geo/intersects? geom query-geom))
                                       idx))
                                   (column dataset geom-col)))]
-          (if (empty? matching-indices)
-            (->dataset {})
-            (select-rows dataset matching-indices)))))
+          (select-rows dataset matching-indices))))
 
      (defn- select-by
        "The rows whose geometry `g` satisfies `(pred g query-geom)`."
-       [dataset query-geom opts pred]
-       (let [geom-col (get opts :geom-column :geometry)
-             geoms (column dataset geom-col)
+       [dataset query-geom geom-col pred]
+       (let [geoms (column dataset geom-col)
              matching-indices (keep-indexed
                                (fn [idx geom]
                                  (when (and geom (pred geom query-geom))
                                    idx))
                                geoms)]
-         (if (empty? matching-indices)
-           (->dataset {})
-           (select-rows dataset (vec matching-indices)))))
+         (select-rows dataset (vec matching-indices))))
 
      (defn select-contains
        "Selects the rows whose geometry contains `query-geom`."
        ([dataset query-geom]
-        (select-contains dataset query-geom {}))
-       ([dataset query-geom opts]
-        (select-by dataset query-geom opts geo/contains?)))
+        (select-contains dataset query-geom :geometry))
+       ([dataset query-geom geom-col]
+        (select-by dataset query-geom geom-col geo/contains?)))
 
      (defn select-within
        "Selects the rows whose geometry is within `query-geom`."
        ([dataset query-geom]
-        (select-within dataset query-geom {}))
-       ([dataset query-geom opts]
-        (select-by dataset query-geom opts geo/within?)))
+        (select-within dataset query-geom :geometry))
+       ([dataset query-geom geom-col]
+        (select-by dataset query-geom geom-col geo/within?)))
 
      (defn map-geometry
-       "Applies `f` to each geometry of a dataset.
-        opts: :geom-column (default :geometry)."
+       "Applies `f` to each geometry of a column and returns the dataset. opts:
+        :geometry-column (default :geometry) and :preserve-index (default
+        false, which rebuilds an existing spatial index)."
        ([dataset f] (map-geometry dataset f {}))
        ([dataset f opts]
-        (let [geom-col (get opts :geom-column :geometry)]
-          (update-column dataset geom-col (fn [geoms] (mapv f geoms))))))
+        (let [geom-col (get opts :geometry-column :geometry)
+              preserve? (get opts :preserve-index false)
+              idx (index-of dataset geom-col)
+              kept (cond->> (:spatial (fd-meta dataset))
+                     (not preserve?) (remove #(= geom-col (:geometry-column %))))
+              mapped (cond-> (update-column dataset geom-col (fn [geoms] (mapv f geoms)))
+                       (seq kept) (->FlowDataset {:spatial (vec kept)}))]
+          (if (and idx (not preserve?))
+            (add-spatial-index mapped geom-col (:indexed-id-column idx))
+            mapped))))
+
+     (defn- strtree-of
+       "A STRtree of the geometries of `geom-col`. A payload has no row map:
+        a query reads the row from the table with :row-idx."
+       [ds geom-col]
+       (let [idx (create-strtree)
+             geoms (column ds geom-col)]
+         (dotimes [i (count geoms)]
+           (when-let [geom (nth geoms i)]
+             (strtree-insert! idx (get-envelope-internal geom)
+                              {:geometry geom :row-idx i})))
+         idx))
 
      (defn add-spatial-index
        "Adds a WasmTS STRtree index on `geom-column` (default :geometry) and an
-        `indexed-id-column` (default :indexed-id). Returns a FlowDataset whose
-        metadata refers to the index."
+        `indexed-id-column` (default :indexed-id). Returns a FlowDataset with
+        the index in its :spatial metadata. It replaces an index on
+        `geom-column`. It throws when the index of another column uses
+        `indexed-id-column`."
        ([ds]
         (add-spatial-index ds :geometry))
        ([ds geom-column]
         (add-spatial-index ds geom-column :indexed-id))
        ([ds geom-column indexed-id-column]
+        (check-id-column! ds geom-column indexed-id-column)
         (let [raw-ds (unwrap-dataset ds)
               n-rows (row-count raw-ds)
               _ (stage! index-label "start" 0 n-rows)
               busy (trace/busy-start! "main" "main"
                                       (str index-label " of " n-rows " rows") nil)
-              ctx-id (register-dataset-context! raw-ds {:geom-column geom-column
-                                                        :build-index? true})
+              tree (strtree-of raw-ds geom-column)
               _ (trace/busy-end! busy)
               _ (stage! index-label "done" n-rows n-rows)
               ids (mapv (fn [_] (str (random-uuid))) (range n-rows))
-              ds-with-ids (add-column raw-ds indexed-id-column ids)
-              spatial-meta {:spatial {:context-id ctx-id
-                                      :geometry-column geom-column
-                                      :indexed-id-column indexed-id-column}}]
-          (->FlowDataset ds-with-ids spatial-meta))))
+              others (into [] (remove #(= geom-column (:geometry-column %)))
+                           (:spatial (fd-meta ds)))]
+          (->FlowDataset (add-column raw-ds indexed-id-column ids)
+                         {:spatial (conj others {:tree tree
+                                                 :geometry-column geom-column
+                                                 :indexed-id-column indexed-id-column})}))))
 
      (defn has-spatial-index?
        ([ds]
         (has-spatial-index? ds :geometry))
        ([ds geom-column]
-        (some? (index-context-id ds geom-column))))
+        (some? (index-of ds geom-column))))
 
      ;; A prepared geometry keeps its segment index, so only the candidates
      ;; used last stay prepared. A polygon under most parcels stays recent.
@@ -1516,15 +1539,18 @@
              (.delete m (.-value (.next (.keys m)))))
            v)))
 
+     ;; The candidates fn of each index tree, built at its first use.
+     (def ^:private candidate-fns (js/WeakMap.))
+
      (defn index-candidates-fn
        "Returns a fn of a featurelike that gives the index payloads
         {:prepared-geometry pg <indexed-id column> id} whose envelopes meet it.
         Returns nil when the dataset has no index on `geom-column`."
        ([dataset] (index-candidates-fn dataset :geometry))
        ([dataset geom-column]
-        (when-let [ctx-id (index-context-id dataset geom-column)]
-          (or (:candidates-fn (get-dataset-context ctx-id))
-              (let [id-column (get-in (fd-meta dataset) [:spatial :indexed-id-column] :indexed-id)
+        (when-let [idx (index-of dataset geom-column)]
+          (or (.get candidate-fns (:tree idx))
+              (let [id-column (:indexed-id-column idx)
                     ids (column dataset id-column)
                     payloads (js/Map.)
                     payload (fn [hit]
@@ -1536,9 +1562,9 @@
                                                 id-column (nth ids i)}))))
                     candidates-of (fn [featurelike]
                                     (mapv payload
-                                          (query-context-index
-                                           ctx-id (get-envelope-internal (feature/to-jts featurelike)))))]
-                (swap! dataset-context-store assoc-in [ctx-id :candidates-fn] candidates-of)
+                                          (strtree-query (:tree idx)
+                                                         (get-envelope-internal (feature/to-jts featurelike)))))]
+                (.set candidate-fns (:tree idx) candidates-of)
                 candidates-of)))))
 
      (defn intersects-any?
@@ -1547,7 +1573,7 @@
         column, or :geometry."
        ([dataset featurelike]
         (intersects-any? dataset featurelike
-                         (get-in (fd-meta dataset) [:spatial :geometry-column] :geometry)))
+                         (or (:geometry-column (first (:spatial (fd-meta dataset)))) :geometry)))
        ([dataset featurelike geom-column]
         (let [g (feature/to-jts featurelike)]
           (if-let [candidates-of (index-candidates-fn dataset geom-column)]
@@ -1558,15 +1584,15 @@
 
      (defn query-spatial-index
        "Returns the index payloads whose envelopes meet the WasmTS `envelope`.
-        Throws when the dataset has no spatial index."
+        Throws when the dataset has no index on `geom-column` (default
+        :geometry)."
        ([ds envelope]
         (query-spatial-index ds envelope :geometry))
-       ([ds envelope _geom-column]
-        (let [ctx-id (get-in (fd-meta ds) [:spatial :context-id])]
-          (if ctx-id
-            (query-context-index ctx-id envelope)
-            (throw (ex-info "Dataset has no spatial index"
-                            {:columns (column-names ds)}))))))
+       ([ds envelope geom-column]
+        (if-let [idx (index-of ds geom-column)]
+          (vec (strtree-query (:tree idx) envelope))
+          (throw (ex-info "Dataset has no spatial index"
+                          {:columns (column-names ds)})))))
 
      (defn dataset->batches
        "Splits a dataset into a seq of datasets of at most :batch-size rows

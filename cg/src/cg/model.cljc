@@ -19,15 +19,21 @@
   (merge {:nodes [] :edges [] :config {}} model))
 
 #?(:cljs
-   (defonce ^:private staged-models (atom {:n 0 :by-id {}})))
+   (defonce ^:private staged-models (atom {:n 0 :by-id {} :by-text {}})))
 
 #?(:cljs
    (defn stage-model!
-     "Store a model under a new integer id and return the id."
+     "Store a model under an integer id and return the id. An equal model
+      gets the id of the first, so a file that runs again stages no model."
      [m]
-     (let [id (:n (swap! staged-models update :n inc))]
-       (swap! staged-models assoc-in [:by-id id] m)
-       id)))
+     (let [k (pr-str m)]
+       (or (get-in @staged-models [:by-text k])
+           (let [id (inc (:n @staged-models))]
+             (swap! staged-models #(-> %
+                                       (assoc :n id)
+                                       (assoc-in [:by-id id] m)
+                                       (assoc-in [:by-text k] id)))
+             id)))))
 
 #?(:cljs
    (defn- fill-arg-refs

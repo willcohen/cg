@@ -405,5 +405,33 @@
      (await (ds/init-arquero!))
      (await (geo/init-proj!))))
 
+
+;; The page fetch reads globalThis.fetch, which these tests replace and then
+;; put back.
+#?(:cljs
+   (defn- with-failed-fetch [thunk]
+     (let [real (.-fetch js/globalThis)]
+       (set! (.-fetch js/globalThis) (fn [_] (js/Promise.resolve #js {:ok false :status 404})))
+       (-> (js/Promise.resolve nil)
+           (.then (fn [_] (thunk)))
+           (.then (fn [_] "no error") (fn [e] (.-message e)))
+           (.finally (fn [] (set! (.-fetch js/globalThis) real)))))))
+
+#?(:cljs
+   (def ^:private layer-url "https://example.invalid/arcgis/rest/services/x/FeatureServer/0"))
+
+#?(:cljs
+   (deftest a-failed-page-fetch-keeps-the-token-out-of-the-error
+     (after (with-failed-fetch #(cio/load-gdal-source layer-url #js {:auth #js {:token "s3cret"}}))
+            (fn [msg]
+              (is (str/includes? msg "HTTP 404") msg)
+              (is (not (str/includes? msg "s3cret")) msg)))))
+
+#?(:cljs
+   (deftest ensure-dataset-sends-the-auth-of-its-opts
+     (after (with-failed-fetch #(ds/ensure-dataset {:url layer-url :opts {:auth {:token "s3cret"}}
+                                                    :keep? false}))
+            (fn [msg] (is (str/includes? msg "token=") msg)))))
+
 #?(:cljs (-> (setup!)
              (.then (fn [_] (run_tests_and_exit_BANG_ "cg.loaders-test")))))

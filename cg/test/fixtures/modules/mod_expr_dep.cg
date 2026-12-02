@@ -1,0 +1,4 @@
+(ns test.mod-expr-dep
+  "Fixture for load_module_test: the dep of mod_expr_user.cg.")
+
+(def x 7)

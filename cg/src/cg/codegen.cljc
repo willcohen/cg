@@ -79,17 +79,22 @@
     (or (vector? v) (map? v)) #?(:clj (str v) :cljs (pr-str v))
     :else (pr-str v)))
 
+(def ^:private cg-ns-aliases
+  "The alias that the generated code writes for a cg namespace: the alias of
+   the examples and of the JS globals."
+  {"cg.dataset" "ds" "cg.geo" "geo" "cg.feature" "feature"})
+
 (defn denamespace-cg
-  "Remove the `cg.` prefix from an operation name, to give the alias form
-   (\"cg.geo/buffer\" -> \"geo/buffer\"). The macro stores :fn in resolved
-   form, and the generated code must match the source as written."
+  "The alias form of an operation name (\"cg.dataset/head\" -> \"ds/head\").
+   The macro stores :fn in resolved form, and the generated code must match
+   the source as written. Another cg namespace loses its `cg.` prefix."
   [s]
-  (if (str/starts-with? s "cg.")
-    (let [slash (str/index-of s "/")]
-      (if (and slash (> slash 3))
-        (str (subs s 3 slash) (subs s slash))
-        s))
-    s))
+  (let [slash (str/index-of s "/")
+        alias (when slash (get cg-ns-aliases (subs s 0 slash)))]
+    (cond
+      alias (str alias (subs s slash))
+      (and (str/starts-with? s "cg.") slash (> slash 3)) (str (subs s 3 slash) (subs s slash))
+      :else s)))
 
 (defn- registered-param-order
   "The declared :params names, in order, for the :fn of a node (for example

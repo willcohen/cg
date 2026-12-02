@@ -35,8 +35,7 @@
                     BufferOp
                     BufferParameters
                     OffsetCurveBuilder)
-                   (org.locationtech.jts.operation.linemerge LineMerger)
-                   (org.locationtech.jts.operation.union CascadedPolygonUnion))))
+                   (org.locationtech.jts.operation.linemerge LineMerger))))
 
 #?(:clj (set! *warn-on-reflection* true))
 
@@ -248,22 +247,21 @@
      :cljs (throw (js/Error. "Right buffer not yet implemented in CLJS"))))
 
 (defn merge-lines
-  "Merge multiple linestrings into connected lines, then union them.
-   Assumes the input MultiLineStrings are all one segment and contiguous."
+  "Merges the lines of `features` where their ends touch. Gives one LineString
+   when all of them join, else a MultiLineString of the merged lines."
   [features]
-  #?(:clj (let [lm (LineMerger.)
-                geoms (map #(.getGeometryN ^Geometry (feature/geometry %) 0) features)]
-            (doseq [g geoms] (.add lm ^Geometry g))
-            (CascadedPolygonUnion/union
-             (into [] (map feature/to-jts) (.getMergedLineStrings lm))))
-     :cljs (let [merger (js/globalThis.wasmts.operation.linemerge.LineMerger.create)]
-             (doseq [f features]
-               (js/globalThis.wasmts.operation.linemerge.LineMerger.add
-                merger (feature/geometry f)))
-             ;; merged is a wasmts array, and the union takes it with no
-             ;; conversion.
-             (let [merged (js/globalThis.wasmts.operation.linemerge.LineMerger.getMergedLineStrings merger)]
-               (js/globalThis.wasmts.operation.union.CascadedPolygonUnion.union merged)))))
+  (let [merged #?(:clj (let [lm (LineMerger.)]
+                         (doseq [f features] (.add lm ^Geometry (feature/geometry f)))
+                         (vec (.getMergedLineStrings lm)))
+                  :cljs (let [merger (js/globalThis.wasmts.operation.linemerge.LineMerger.create)]
+                          (doseq [f features]
+                            (js/globalThis.wasmts.operation.linemerge.LineMerger.add
+                             merger (feature/geometry f)))
+                          (vec (js/globalThis.wasmts.operation.linemerge.LineMerger.getMergedLineStrings
+                                merger))))]
+    (if (= 1 (count merged))
+      (first merged)
+      (feature/multi-linestring merged))))
 
 ;; transform-geom uses clj-proj (net.willcohen.proj.proj on the JVM, proj-wasm
 ;; on JS), not JTS.
@@ -283,6 +281,7 @@
    (do
      (defonce ^:private proj-initialized? (atom false))
      (defonce ^:private proj-init-promise (atom nil))
+     (defonce ^:private transformer-cache (atom {}))
 
      (defn init-proj!
        "Initialize PROJ (WASM). Returns a Promise that resolves when PROJ is
@@ -306,10 +305,10 @@
              (.then (fn [_]
                       (reset! proj-initialized? false)
                       (reset! proj-init-promise nil)
+                      ;; Each transformer belongs to the pool that ends here.
+                      (reset! transformer-cache {})
                       true)))
-         (js/Promise.resolve false)))
-
-     (defonce ^:private transformer-cache (atom {}))))
+         (js/Promise.resolve false)))))
 
 #?(:clj
    (do

@@ -228,8 +228,7 @@
       (= 1 (count gf))
       (let [remainder (dissoc m (key (first gf)))]
         (if (and (= 1 (count remainder))
-                 (= 1 (count (vals remainder)))
-                 (>= (count (first (vals remainder))) 1))
+                 (map? (val (first remainder))))
           :one-geom-with-properties-map
           :one-geom-with-flat-properties))
       (not (nil? gfm))
@@ -311,11 +310,7 @@
      (-geometry [this] this)
      (-properties [_this] {})
      (-assoc-geometry [_this s] s)
-     (-update-geometry
-       ([this f] (f this))
-       ([this f & args]
-        (-update-geometry
-         this (fn [x] (apply f (cons x args))))))
+     (-update-geometry [this f] (f this))
      (-assoc-properties [this p] (-to-feature this p))
      (-update-properties [this f] (-update-properties (-to-feature this) f))))
 
@@ -331,10 +326,7 @@
                    :-geometry get-geometry-from-map
                    :-properties get-properties-from-map
                    :-assoc-geometry (fn [m s] (assoc m (get-geometry-field-name-from-map m) s))
-                   :-update-geometry (fn
-                                       ([m f] (update m (get-geometry-field-name-from-map m) f))
-                                       ([m f & args]
-                                        (-update-geometry m (fn [x] (apply f (cons x args))))))
+                   :-update-geometry (fn [m f] (update m (get-geometry-field-name-from-map m) f))
                    :-assoc-properties map-assoc-properties
                    :-update-properties map-update-properties}]
      (doseq [c [clojure.lang.PersistentArrayMap clojure.lang.PersistentHashMap FastStruct]]
@@ -393,8 +385,7 @@
               (f this)
               (update this (get-geometry-field-name-from-map this) f))))
   ([this f & args]
-   #?(:clj (apply -update-geometry this f args)
-      :cljs (update-geometry this (fn [x] (apply f (cons x args)))))))
+   (update-geometry this (fn [x] (apply f x args)))))
 
 (defn assoc-properties [this p]
   #?(:clj (-assoc-properties this p)

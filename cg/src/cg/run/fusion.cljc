@@ -12,6 +12,7 @@
 
 (ns cg.run.fusion
   (:require [cg.feature :as f]
+            #?(:clj [cg.trace :as trace])
             [clojure.string :as str])
   #?(:clj
      (:import [org.locationtech.jts.geom Geometry TopologyException]
@@ -125,7 +126,7 @@
            (assoc! rt :error (str "post-repair: " (ex-message t))))))))
 
 (def default-row-id-keys
-  "The ordered row keys that name a row in the trace and the DIAG lines.
+  "The ordered row keys that name a row in the trace.
    The :row-id-keys opt of `cg.run/model->flow` overrides them."
   [:id])
 
@@ -137,7 +138,7 @@
 
 #?(:clj
    (defn- diag-row-id
-     "The id of `r` for a DIAG line. The keys come from the :row-id-keys
+     "The id of `r` for a row-error event. The keys come from the :row-id-keys
       metadata of the row-fn `f`."
      [r f]
      (or (row-id r (or (:row-id-keys (meta f)) default-row-id-keys)) "?")))
@@ -146,7 +147,7 @@
 (defn apply-row-chain
   "Apply `row-fns` in order to `row` and return the final persistent map. A row with `:error`
    skips the rest, and an exception in a fn becomes `:error` (its message) on the row.
-   JVM: fn meta :row-reads names the geometry keys to repair, :row-id-keys the DIAG id keys."
+   JVM: fn meta :row-reads names the geometry keys to repair, :row-id-keys the keys of the row id."
   [row row-fns]
   (persistent!
    (reduce (fn [r [#_{:clj-kondo/ignore [:unused-binding]} idx f]]
@@ -164,19 +165,19 @@
                         ;; repaired.
                         (let [reads (or (not-empty (:row-reads (meta f)))
                                         #{:geometry})]
-                          (println "DIAG apply-row-chain TopologyException retry"
-                                   "row-id=" (diag-row-id r f)
-                                   "op-idx=" idx
-                                   "reads=" reads
-                                   "msg=" (.getMessage te))
+                          (trace/emit! "row-retry" {:row-id (diag-row-id r f)
+                                                    :op-idx idx
+                                                    :reads (mapv name reads)
+                                                    :message (.getMessage te)})
                           (retry-after-topology-exception r f reads)))])
                  (catch #?(:clj Throwable :cljs :default) t
+                   ;; One event for each row, and run-file prints one line for
+                   ;; the run, because a long run can fail many rows.
                    #?(:clj
-                      (println "DIAG apply-row-chain :error"
-                               "row-id=" (diag-row-id r f)
-                               "op-idx=" idx
-                               "exc=" (.getName (class t))
-                               "msg=" (.getMessage t)))
+                      (trace/emit! "row-error" {:row-id (diag-row-id r f)
+                                                :op-idx idx
+                                                :exception (.getName (class t))
+                                                :message (.getMessage t)}))
                    (assoc! r :error (ex-message t))))))
            #?(:clj (ensure-transient row) :cljs (transient row))
            (map-indexed vector row-fns))))

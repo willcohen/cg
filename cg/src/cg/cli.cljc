@@ -23,14 +23,14 @@
 
 #?(:clj (set! *warn-on-reflection* true))
 
-(defn- exit! [code]
-  #?(:clj (System/exit code)
-     :cljs (js/process.exit code)))
-
-(defn- require-file! [file]
+(defn- file-missing?
+  "True, after it prints the error, when `file` does not exist. A command
+   gives its exit code and does not exit, because a REPL or the backend can
+   call it."
+  [file]
   (when-not (util/file-exists? file)
     (println "Error: File not found:" file)
-    (exit! 1)))
+    true))
 
 (defn- print-error [e]
   (println "Error:" (ex-message e))
@@ -43,7 +43,7 @@
    cljs it evaluates the code: squint's eval env holds a model as
    compiler-side data, and clj->js gives the plain object."
   [file]
-  #?(:clj (:models (introspect/extract-models-from-file file))
+  #?(:clj (update-keys (:models (introspect/extract-models-from-file file)) str)
      :cljs (let [code (util/read-file file)]
              (run/eval-cg code)
              (reduce (fn [models nm]
@@ -55,108 +55,115 @@
   "Print a summary of each model that the .cg file `file` builds, or the full
   model :binding in `opts`. Gives the exit code."
   [file & [opts]]
-  (require-file! file)
-  (println "=== Extracting Models from" file "===")
-  (println)
-  (try
-    (let [models (file-models file)
-          binding-filter (:binding opts)]
-      (cond
-        (empty? models)
-        (do (println "No models found in file.")
-            (println "Make sure the file contains model definitions using item->, coll->, or table->")
-            1)
+  (if (file-missing? file)
+    1
+    (do
+      (println "=== Extracting Models from" file "===")
+      (println)
+      (try
+        (let [models (file-models file)
+              binding-filter (:binding opts)]
+          (cond
+            (empty? models)
+            (do (println "No models found in file.")
+                (println "Make sure the file contains model definitions using item->, coll->, or table->")
+                1)
 
-        binding-filter
-        (do (println "Found" (count models) "model(s):")
-            (println)
-            (if-let [model (get models binding-filter)]
-              (do (println "Model:" binding-filter)
-                  (println)
-                  #?(:clj (pprint/pprint model) :cljs (js/console.log model))
-                  0)
-              (do (println "Error: Model" binding-filter "not found")
-                  (println "Available models:" (keys models))
-                  1)))
+            binding-filter
+            (do (println "Found" (count models) "model(s):")
+                (println)
+                (if-let [model (get models binding-filter)]
+                  (do (println "Model:" binding-filter)
+                      (println)
+                      #?(:clj (pprint/pprint model) :cljs (js/console.log model))
+                      0)
+                  (do (println "Error: Model" binding-filter "not found")
+                      (println "Available models:" (keys models))
+                      1)))
 
-        :else
-        (do (println "Found" (count models) "model(s):")
-            (println)
-            (doseq [{:keys [name node-count edge-count operations]} (introspect/list-models models)]
-              (println "•" name)
-              (println "  Nodes:" node-count)
-              (println "  Edges:" edge-count)
-              (println "  Operations:" (vec operations))
-              (println))
-            0)))
-    (catch #?(:clj Exception :cljs :default) e
-      (print-error e)
-      1)))
+            :else
+            (do (println "Found" (count models) "model(s):")
+                (println)
+                (doseq [{:keys [name node-count edge-count operations]} (introspect/list-models models)]
+                  (println "•" name)
+                  (println "  Nodes:" node-count)
+                  (println "  Edges:" edge-count)
+                  (println "  Operations:" (vec operations))
+                  (println))
+                0)))
+        (catch #?(:clj Exception :cljs :default) e
+          (print-error e)
+          1)))))
 
 (defn generate
   "Write .cg source from the models of the .cg file `file`. `opts`: :output,
   a file path (default: stdout), and :binding, the one model to write. Gives
   the exit code."
   [file & [opts]]
-  (require-file! file)
-  (try
-    (let [{:keys [metadata]} (metadata/split-code-and-metadata (util/read-file file))
-          models (file-models file)
-          binding-filter (:binding opts)
-          models-to-gen (if binding-filter
-                          (if-let [m (get models binding-filter)]
-                            {binding-filter m}
-                            (do (println "Error: Model" binding-filter "not found")
-                                (exit! 1)))
-                          models)
-          generated-code (str/join "\n\n"
-                                   (for [[name model] models-to-gen]
-                                     (str "(def " name "\n"
-                                          "  " (codegen/flow-graph->cg-code model) ")")))
-          full-code (if (seq metadata)
-                      (codegen/append-visual-metadata generated-code metadata)
-                      generated-code)]
-      (if-let [output (:output opts)]
-        (do (util/write-file! output full-code)
-            (println "✓ Generated code written to:" output))
-        (println full-code))
-      0)
-    (catch #?(:clj Exception :cljs :default) e
-      (print-error e)
-      1)))
+  (if (file-missing? file)
+    1
+    (try
+      (let [{:keys [metadata]} (metadata/split-code-and-metadata (util/read-file file))
+            models (file-models file)
+            binding-filter (:binding opts)
+            models-to-gen (if binding-filter
+                            (if-let [m (get models binding-filter)]
+                              {binding-filter m}
+                              ;; print-error of the catch prints it, and the
+                              ;; command gives 1.
+                              (throw (ex-info (str "Model " binding-filter " not found")
+                                              {:binding binding-filter})))
+                            models)
+            generated-code (str/join "\n\n"
+                                     (for [[name model] models-to-gen]
+                                       (str "(def " name "\n"
+                                            "  " (codegen/flow-graph->cg-code model) ")")))
+            full-code (if (seq metadata)
+                        (codegen/append-visual-metadata generated-code metadata)
+                        generated-code)]
+        (if-let [output (:output opts)]
+          (do (util/write-file! output full-code)
+              (println "✓ Generated code written to:" output))
+          (println full-code))
+        0)
+      (catch #?(:clj Exception :cljs :default) e
+        (print-error e)
+        1))))
 
 (defn validate
   "Check the round trip of the .cg file `file` (code to model to code) and
   print the result for each model. True when every model round-trips."
   [file]
-  (require-file! file)
-  (println "=== Validating" file "===")
-  (println)
-  (try
-    (let [{:keys [code]} (metadata/split-code-and-metadata (util/read-file file))
-          models (file-models file)
-          original-normalized (codegen/normalize-code code)]
-      (if (empty? models)
-        (do (println "No models found in file.")
-            false)
-        (let [valid (doall
-                     (for [[name model] models
-                           :let [generated (codegen/normalize-code (codegen/flow-graph->cg-code model))
-                                 ok? (str/includes? original-normalized generated)]]
-                       (do (if ok?
-                             (println "✓" name ": round-trip OK")
-                             (do (println "✗" name ": round-trip FAILED")
-                                 (println "  Generated code doesn't match original")))
-                           ok?)))]
-          (println)
-          (if (every? true? valid)
-            (do (println "✓ All models validate successfully!")
-                true)
-            (do (println "✗ Validation failed for some models")
-                false)))))
-    (catch #?(:clj Exception :cljs :default) e
-      (print-error e)
-      false)))
+  (if (file-missing? file)
+    false
+    (do
+      (println "=== Validating" file "===")
+      (println)
+      (try
+        (let [{:keys [code]} (metadata/split-code-and-metadata (util/read-file file))
+              models (file-models file)
+              original-normalized (codegen/normalize-code code)]
+          (if (empty? models)
+            (do (println "No models found in file.")
+                false)
+            (let [valid (doall
+                         (for [[name model] models
+                               :let [generated (codegen/normalize-code (codegen/flow-graph->cg-code model))
+                                     ok? (str/includes? original-normalized generated)]]
+                           (do (if ok?
+                                 (println "✓" name ": round-trip OK")
+                                 (do (println "✗" name ": round-trip FAILED")
+                                     (println "  Generated code doesn't match original")))
+                               ok?)))]
+              (println)
+              (if (every? true? valid)
+                (do (println "✓ All models validate successfully!")
+                    true)
+                (do (println "✗ Validation failed for some models")
+                    false)))))
+        (catch #?(:clj Exception :cljs :default) e
+          (print-error e)
+          false)))))
 
 (defn- cell [v]
   (if (feature/is-geometry? v)

@@ -65,6 +65,7 @@
        "test/cg/dataset_spatial_test.cljc"
        "test/cg/parcel_js_test.cljc"
        "test/cg/parcel_coverage_test.cljc"
+       "test/cg/layer_crs_test.cljc"
        "test/cg/zoning_load_test.cljc"
        "test/cg/zoning_rules_test.cljc"
        "test/cg/parser/extract_test.cljc"
@@ -79,6 +80,8 @@
        "test/cg/report_test.cljc"
        "test/cg/report_crosstab_test.cljc"
        "test/cg/parcel_flatten_row_test.cljc"
+       "test/cg/pool_terminate_test.cljc"
+       "test/cg/geo_crs_projjson_test.cljc"
        "test/cg/parcel_lot_type_smoke_test.cljc"
        "test/cg/parcel_edge_split_test.cljc"
        "test/cg/parcel_schema_test.cljc"
@@ -407,7 +410,7 @@ refresh the imported copies:
    (let [file (or (first *command-line-args*)
                   (do (println "Usage: bb show-model <file.cg>")
                       (System/exit 1)))]
-     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (cli/show-model \"" file "\"))")))}
+     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (cli/show-model " (pr-str file) "))")))}
 
   generate
   {:doc "Regenerate .cg code from models (usage: bb generate <file.cg>)"
@@ -415,7 +418,7 @@ refresh the imported copies:
    (let [file (or (first *command-line-args*)
                   (do (println "Usage: bb generate <file.cg>")
                       (System/exit 1)))]
-     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (cli/generate \"" file "\"))")))}
+     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (cli/generate " (pr-str file) "))")))}
 
   validate
   {:doc "Verify round-trip code → model → code (usage: bb validate <file.cg>)"
@@ -423,7 +426,7 @@ refresh the imported copies:
    (let [file (or (first *command-line-args*)
                   (do (println "Usage: bb validate <file.cg>")
                       (System/exit 1)))]
-     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (if (cli/validate \"" file "\") 0 1))")))}
+     (clojure "-M" "-e" (str "(require '[cg.cli :as cli]) (System/exit (if (cli/validate " (pr-str file) ") 0 1))")))}
 
   run
   {:override-builtin true
@@ -453,14 +456,16 @@ threading-macro binding of the file, or the one --model names."
            (pr-str file) " " (pr-str opts) "))")))}
 
   node-run
-  {:doc "Execute .cg file using Node.js (usage: bb node-run <file.cg>)"
+  {:doc "Execute .cg file using Node.js (usage: bb node-run <file.cg>
+[--model NAME] [--timeout-ms N])"
    :depends [squint]
    :task
-   (let [file (or (first *command-line-args*)
-                  (do (println "Usage: bb node-run <file.cg>")
-                      (System/exit 1)))]
-     ;; --experimental-wasm-exnref required for PROJ WASM on Node.js 24+
-     (tasks/shell "node" "--experimental-wasm-exnref" "bin/cg.mjs" "run" file))}
+   (do (when-not (first *command-line-args*)
+         (println "Usage: bb node-run <file.cg> [--model NAME] [--timeout-ms N]")
+         (System/exit 1))
+       ;; --experimental-wasm-exnref required for PROJ WASM on Node.js 24+
+       (apply tasks/shell "node" "--experimental-wasm-exnref" "bin/cg.mjs" "run"
+              *command-line-args*))}
 
   repl
   {:override-builtin true

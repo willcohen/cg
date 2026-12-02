@@ -129,5 +129,25 @@
        (is (>= (- (:ts end) (:ts start)) 5)
            "end timestamp is at least 5ms after start (sleep)"))))
 
+
+#?(:clj
+   (deftest a-run-with-no-trace-folder-does-not-wait
+     (is (nil? (trace/traces-dir)))
+     (let [t0 (System/nanoTime)]
+       (trace/call-with-file-writer "x" (fn [] 1))
+       (is (< (/ (- (System/nanoTime) t0) 1e6) 25)))))
+
+
+#?(:clj
+   (deftest a-flow-name-outside-the-bmp-opens-a-trace-file
+     (let [dir (str (java.nio.file.Files/createTempDirectory
+                     "cg-trace" (make-array java.nio.file.attribute.FileAttribute 0)))]
+       (System/setProperty "cg.trace.dir" dir)
+       (try
+         (let [s (trace/open-file-writer! "parcels-\uD83D\uDE00")]
+           (trace/close-file-writer! s)
+           (is (some? (:path s))))
+         (finally (System/clearProperty "cg.trace.dir"))))))
+
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (run_tests_and_exit_BANG_ "cg.trace-test")))))

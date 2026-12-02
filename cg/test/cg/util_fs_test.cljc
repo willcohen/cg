@@ -12,7 +12,7 @@
    The cljs suite loads cg.util as an ES module and sets no
    globalThis.nodeFs, which is how an npm consumer loads it. An ES module has
    no require, so cg.util must find node:fs another way."
-  #?(:clj (:require [clojure.test :refer [deftest is]]
+  #?(:clj (:require [clojure.test :refer [deftest is use-fixtures]]
                     [cg.util :as util])
      :cljs (:require [cljs.test :refer [deftest is]]
                      ["../../src/cg/util.mjs" :as util]
@@ -25,9 +25,22 @@
 
 #?(:clj (set! *warn-on-reflection* true))
 
-(defn- temp-dir []
-  #?(:clj (str (Files/createTempDirectory "cg-util-fs" (make-array FileAttribute 0)))
-     :cljs (fs/mkdtempSync (node-path/join (os/tmpdir) "cg-util-fs"))))
+(def ^:private made-dirs (atom []))
+
+(defn- temp-dir
+  "A new folder, which delete-temp-dirs! deletes after the tests."
+  []
+  (let [d #?(:clj (str (Files/createTempDirectory "cg-util-fs" (make-array FileAttribute 0)))
+             :cljs (fs/mkdtempSync (node-path/join (os/tmpdir) "cg-util-fs")))]
+    (swap! made-dirs conj d)
+    d))
+
+(defn- delete-temp-dirs! []
+  (doseq [d @made-dirs]
+    #?(:clj (doseq [^java.io.File f (reverse (file-seq (java.io.File. ^String d)))] (.delete f))
+       :cljs (fs/rmSync d #js {:recursive true :force true}))))
+
+#?(:clj (use-fixtures :once (fn [t] (try (t) (finally (delete-temp-dirs!))))))
 
 (deftest make-dirs-creates-nested-directories
   (let [root (temp-dir)
@@ -74,4 +87,4 @@
     (let [v (util/read-edn f)]
       (is (= {:keyword-cols #{"lot-type"} :three-valued-cols #{} :crs "EPSG:2249"} v)))))
 
-#?(:cljs (run_tests_and_exit_BANG_ "cg.util-fs-test"))
+#?(:cljs (run_tests_and_exit_BANG_ delete-temp-dirs! "cg.util-fs-test"))

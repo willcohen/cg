@@ -18,6 +18,7 @@
                      ["../../src/cg/geo.mjs" :as geo]
                      ["../../src/cg/feature.mjs" :as feature]
                      ["../../src/cg/dataset.mjs" :as ds]
+                     ["../../src/cg/model.mjs" :as model]
                      ["./wasmts_setup.mjs" :refer [init_wasmts_BANG_]]
                      ["./test_runner.mjs" :refer [run_tests_and_exit_BANG_ after error-message]])))
 
@@ -147,6 +148,36 @@
               "the message names the models of the file")))
 
 ;; A host does not call register-namespace!, and this file does not either.
+#?(:cljs
+   (deftest an-equal-model-is-staged-once
+     (let [m {:nodes [{:id "a"}] :edges [] :config {:batch-size 7}}]
+       (is (= (model/stage-model! m) (model/stage-model! (merge {} m)))))))
+
+(deftest a-last-map-of-a-chain-is-its-config
+  (let [m (run/eval-cg (str "(require '[cg.macros :refer [item->]])"
+                            "(require '[cg.geo :as geo])"
+                            "(item-> :xs (geo/centroid) {:parallelism 8})"))]
+    (is (= 8 (get-in m [:config :parallelism])))
+    (is (= 3 (count (:nodes m))) "the source, the op and the sink")))
+
+(defn- run-error
+  "The error of a run of `text`, or nil."
+  [text]
+  #?(:clj (try (run/run-file text) nil (catch Exception e e))
+     :cljs (.then (run/run-file text) (fn [_] nil) identity)))
+
+(deftest a-source-table-that-is-missing-or-nil-says-which
+  (let [text #(str "(require '[cg.macros :refer [table->]])\n"
+                   "(def none nil)\n"
+                   "(def m (table-> " % " (map-layer {:name \"m\"})))")]
+    (after (run-error (text ":none"))
+           (fn [e]
+             (is (= "the table :none is nil" (ex-message e)))
+             (after (run-error (text ":missing"))
+                    (fn [e]
+                      (is (= "the table :missing does not exist" (ex-message e)))
+                      (is (some? (ex-cause e)) "the error of the lookup")))))))
+
 (deftest a-when-row-rung-runs-as-a-host-runs-it
   (after (run/run-file (str "(require '[cg.dataset :as ds])\n"
                             "(require '[cg.macros :refer [table->]])\n"

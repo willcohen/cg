@@ -161,7 +161,10 @@
   "Returns the double value closest to x and equal to a mathematical integer."
   [x]
   #?(:clj (m/rint x)
-     :cljs (js/Math.round x)))  ; JS has no rint. Math.round differs on a tie.
+     ;; JS has no rint, and Math.round rounds a tie up. rint rounds a tie to
+     ;; the even integer.
+     :cljs (let [r (js/Math.round x)]
+             (if (and (== 0.5 (- r x)) (odd? r)) (dec r) r))))
 
 (defn signum
   "Returns the signum function of x: -1.0 if negative, 0.0 if zero, 1.0 if positive."
@@ -179,7 +182,10 @@
   "Returns a value with the magnitude of the first argument and the sign of the second."
   [magnitude sign]
   #?(:clj (m/copy-sign magnitude sign)
-     :cljs (* (js/Math.abs magnitude) (js/Math.sign sign))))
+     ;; Math.sign gives 0 for a sign of 0, and copySign keeps the magnitude.
+     ;; 1/sign is negative for a negative sign and for -0.
+     :cljs (let [a (js/Math.abs magnitude)]
+             (if (neg? (/ 1 sign)) (- a) a))))
 
 (defn random
   "Returns a random double between 0.0 (inclusive) and 1.0 (exclusive)."

@@ -7,7 +7,7 @@
 (ns cg.ensure-dataset-test
   "ensure-dataset (cache-or-fetch over load-gdal!) tests. The cache file is
    GeoJSON."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.java.io :as jio]
             [cg.dataset :as cds]
             [cg.feature :as f]
@@ -18,8 +18,22 @@
 
 (set! *warn-on-reflection* true)
 
-(defn- temp-cache-dir []
-  (str (Files/createTempDirectory "cg-ensure-dataset" (make-array FileAttribute 0))))
+(def ^:private made-dirs (atom []))
+
+(defn- temp-cache-dir
+  "A new folder, which the fixture deletes after the tests."
+  []
+  (let [d (str (Files/createTempDirectory "cg-ensure-dataset" (make-array FileAttribute 0)))]
+    (swap! made-dirs conj d)
+    d))
+
+(use-fixtures :once
+  (fn [t]
+    (try (t)
+         (finally
+           (doseq [d @made-dirs
+                   ^java.io.File f (reverse (file-seq (jio/file d)))]
+             (.delete f))))))
 
 (defn- cache-data-files
   "The cached datasets in `dir`, without the sidecars."

@@ -68,7 +68,11 @@
                                        (.-byteLength wasm-bin)))))})
                    (.call orig-fetch js/globalThis url))))
          (await (js/import "@wcohen/wasmts/dist/wasmts.js"))
-         (await (js/Promise. (fn [resolve] (js/setTimeout resolve 2000))))
+         ;; The module sets globalThis.wasmts.geom once its wasm is ready.
+         (loop [ms 0]
+           (when (and (not (some-> (.-wasmts js/globalThis) .-geom)) (< ms 30000))
+             (await (js/Promise. (fn [resolve] (js/setTimeout resolve 20))))
+             (recur (+ ms 20))))
          (when-not (and (.-wasmts js/globalThis) (.. js/globalThis -wasmts -geom))
            (throw (js/Error. "wasmts failed to initialize (globalThis.wasmts.geom missing)")))
          js/globalThis.wasmts))))

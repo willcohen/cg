@@ -33,7 +33,7 @@
             ;; Reached through js* (js-math), which clj-kondo does not see.
             #?(:cljs #_{:clj-kondo/ignore [:unused-namespace]} [cg.math :as math])
             #?(:cljs ["squint-cljs" :as squint-compiler])
-            #?(:cljs [cg.macros :as macros])
+            [cg.macros :as macros]
             #?(:cljs [cg.io :as io])
             #?(:cljs [cg.parser.core :as parser])
             #?(:clj [cg.trace :as trace]
@@ -64,15 +64,23 @@
          (.call rslv im "gdal-wasm/gdal-handler")
          "gdal-wasm/gdal-handler"))))
 
+#?(:cljs (defonce ^:private !pool-terminated (atom false)))
+
 #?(:cljs
    (defn ^:async init-cg-workers!
      "Start the joint proj/wasmts/gdal worker pool and give it, or the existing pool.
       `opts`: :wasmts-js-url (required), :size, :wasmts-wasm-binary, :proj-init,
-      :gdal-init, :wasmts-handler-url (required from unbundled src/cg/run.mjs)."
+      :gdal-init, :wasmts-handler-url (required from unbundled src/cg/run.mjs).
+      Throws after terminate-cg-workers!: a process gets one pool."
      ([] (init-cg-workers! {}))
      ([opts]
+      ;; proj-wasm adopts only the first pool of a process, so a second pool
+      ;; fails at its first PROJ call with \"worker-router: pool terminated\".
+      (when @!pool-terminated
+        (throw (js/Error. (str "init-cg-workers!: this process terminated its worker pool, "
+                               "and a new pool cannot start. Start a new process."))))
       ;; A shared process (a test suite with --test-isolation=none) calls this
-      ;; more than one time. terminate-cg-workers! permits a new pool.
+      ;; more than one time, and gets the live pool.
       (or (cg-pool-reg/current-pool)
           (let [size            (or (:size opts)
                                     (when (exists? js/navigator)
@@ -113,11 +121,13 @@
 #?(:cljs
    (defn ^:async terminate-cg-workers!
      "Run the :pre-terminate hook of each handler, then terminate the joint pool.
-      Gives :terminated or :no-pool."
+      Gives :terminated or :no-pool. After this, init-cg-workers! throws for the
+      rest of the process."
      []
      (if-let [registry (cg-pool-reg/current-registry)]
        (do (await (wp/shutdown-pool! registry))
            (cg-pool-reg/clear-registry!)
+           (reset! !pool-terminated true)
            :terminated)
        :no-pool)))
 
@@ -266,7 +276,7 @@
     op-ref
     (let [qualified-name (cond
                            #?@(:clj
-                               [(symbol? op-ref) (str op-ref)
+                               [(symbol? op-ref) (qualify-op-name (str op-ref))
 
                                 (keyword? op-ref) (qualify-op-name (subs (str op-ref) 1))])
 
@@ -460,9 +470,6 @@
       :else
       dset)))
 
-;; Each when-row rung names cg.run/when-row, and on JS an op resolves only
-;; through the registry.
-#?(:cljs (register-namespace! "cg.run" #js {"when_row" when-row}))
 
 ;; when-row is a whole-dataset op. Without :row-shape, operation->step sends a
 ;; when-row node down the per-geometry path, which fails ("Geometry column not
@@ -472,7 +479,10 @@
                               :row-shape :whole-dataset})
 
 ;; aggregate lives in cg.run for the same reason as when-row: its :op needs
-;; resolve-operation.
+;; resolve-operation. It is a whole-dataset op for the same reason too.
+(feature/register-operation! "cg.run/aggregate"
+                             {:type :transformer
+                              :row-shape :whole-dataset})
 
 (defn- resolve-reducer
   "The reducer fn of the config :op keyword `op-kw`. Throws when the key
@@ -490,6 +500,8 @@
   output column to {:op <reducer-kw> :over <col>?}. Gives one row per group,
   with the column :group and one column per config key."
   [grouped config]
+  ;; The reducers of cg.dataset.agg are JVM only.
+  #?(:cljs (throw (ex-info "aggregate runs on the JVM only" {:op "aggregate"})))
   (when-not (dataset/grouped? grouped)
     (throw (ex-info "aggregate input must be partition-by-shaped (grouped? false)"
                     {:input grouped})))
@@ -512,6 +524,10 @@
                             (update m k (fnil conj []) v))
                           acc row))
              {} result-rows))))
+
+;; Each when-row or aggregate rung names its fn in cg.run, and on JS an op
+;; resolves only through the registry.
+#?(:cljs (register-namespace! "cg.run" #js {"when_row" when-row "aggregate" aggregate}))
 
 (defn source-operation->step
   "A step fn for a source operation: on its dummy :trigger input it emits the
@@ -724,20 +740,23 @@
            (flow/lift1->step
             (fn [wrapped-batch]
               (let [batch (dataset/unwrap-dataset wrapped-batch)
+                    ;; A row with no geometry keeps none: apply-params reads
+                    ;; a nil item as no item, and the op gets too few args.
                     transformed (dataset/map-geometry batch
                                                       (fn [geom]
-                                                        (apply-params op-fn geom params schema))
+                                                        (when (some? geom)
+                                                          (apply-params op-fn geom params schema)))
                                                       {:preserve-index true})]
                 (dataset/wrap-dataset transformed))))))))))
 
 (defn expand-model
   "Replace each :type :group node of `model` with its :expansion, rewiring
-  group edges to the :entry and :exit nodes."
+  group edges to the :entry and :exit nodes. The expansion takes the place of
+  its group, because plan-fusion reads the node order as the flow order."
   [model]
   (let [nodes (:nodes model)
         edges (:edges model)
-        group-nodes (filter #(= :group (:type %)) nodes)
-        non-group-nodes (filter #(not= :group (:type %)) nodes)]
+        group-nodes (filter #(= :group (:type %)) nodes)]
 
     (if (empty? group-nodes)
       model
@@ -748,11 +767,9 @@
                                       :exit (get-in g [:expansion :exit])}])
                                   group-nodes))
 
-            internal-nodes (mapcat (fn [g]
-                                     (let [mode (:mode g)]
-                                       (map #(assoc % :mode mode :type :operation)
-                                            (get-in g [:expansion :nodes]))))
-                                   group-nodes)
+            internal-nodes (fn [g]
+                             (map #(assoc % :mode (:mode g) :type :operation)
+                                  (get-in g [:expansion :nodes])))
 
             internal-edges (mapcat #(get-in % [:expansion :edges]) group-nodes)
 
@@ -766,7 +783,8 @@
                                      from-group (assoc :from (:exit from-group)))))
                                edges)
 
-            new-nodes (vec (concat non-group-nodes internal-nodes))
+            new-nodes (vec (mapcat (fn [n] (if (= :group (:type n)) (internal-nodes n) [n]))
+                                   nodes))
             new-edges (vec (concat rewired-edges internal-edges))]
 
         (assoc model :nodes new-nodes :edges new-edges)))))
@@ -1024,8 +1042,13 @@
                        :cljs {})
          fusable-groups #?(:clj
                            (->> (:groups (fusion/plan-fusion model))
+                                ;; A lone per-row op is a group too, because the
+                                ;; fused step runs the rows on the pool and the
+                                ;; per-row step of operation->step on one thread.
+                                ;; A group of one can be an op that is not per-row.
                                 (filterv (fn [g]
-                                           (and (>= (count g) 2)
+                                           (and (= :per-row (:row-shape (feature/get-operation-info
+                                                                         (fusion/node->op-key (node-by-id (first g))))))
                                                 (every? (fn [id]
                                                           (let [n (node-by-id id)]
                                                             (and (= :operation (:type n))
@@ -1319,6 +1342,17 @@
      "The SCI context of eval-cg, and so of run-file, when bound. A backend
       session binds its own context, so that a run keeps its values there."
      nil))
+
+#?(:clj
+   (defn- sci-ns-alias
+     "The namespace symbol of `alias-sym` in the current SCI namespace of the
+      context of eval-cg, or nil."
+     [alias-sym]
+     (let [ctx (or *cg-context* (get-cg-context))
+           ns-sym (symbol (str @sci/ns))]
+       (get-in @(:env ctx) [:namespaces ns-sym :aliases alias-sym]))))
+
+#?(:clj (macros/set-sci-alias-resolver! sci-ns-alias))
 
 #?(:cljs (def ^:private js-model (js* "model")))
 #?(:cljs (def ^:private js-macros (js* "macros")))
@@ -1745,6 +1779,22 @@
              (try (eval-cg (str "(clj->js " nm ")"))
                   (catch :default _ nil)))))
 
+(defn- source-value
+  "The value of the def `nm` of a source node. Throws when no def has the
+  name, with the error of the lookup as the cause, and when the value is nil."
+  [nm file-ns]
+  (let [missing #(ex-info (str "the table :" nm " does not exist") {:table nm} %)
+        v (try #?(:clj (eval-cg (str file-ns nm))
+                  :cljs (if file-ns
+                          (unchecked-get file-ns (util/munge-name nm))
+                          (eval-cg nm)))
+               (catch #?(:clj Exception :cljs :default) e (throw (missing e))))]
+    (cond
+      ;; A module namespace object has a getter for each def only.
+      #?(:clj false :cljs (identical? js/undefined v)) (throw (missing nil))
+      (nil? v) (throw (ex-info (str "the table :" nm " is nil") {:table nm}))
+      :else v)))
+
 (defn- source-bindings
   "{data-ref value} for each source node of `model`, from the def of each
   binding name. A def value spliced into :data-ref is its own data."
@@ -1755,12 +1805,7 @@
               :let [r (:data-ref node)]]
           (if #?(:clj (or (instance? clojure.lang.Named r) (string? r))
                  :cljs (string? r))
-            [r (or (try #?(:clj (eval-cg (str file-ns (name r)))
-                           :cljs (if file-ns
-                                   (unchecked-get file-ns (util/munge-name (name r)))
-                                   (eval-cg (name r))))
-                        (catch #?(:clj Exception :cljs :default) _ nil))
-                   (throw (ex-info (str "the table :" (name r) " does not exist") {:table (name r)})))]
+            [r (source-value (name r) file-ns)]
             [r r]))))
 
 (defn- model-names-or-nil
@@ -1791,6 +1836,8 @@
      :result #?(:clj (run-model m (source-bindings m file-ns) (assoc run-opts :name nm))
                 :cljs (await (run-model m (source-bindings m file-ns) (assoc run-opts :name nm))))}
     (catch #?(:clj Exception :cljs :default) e
+      ;; The hosts show the printed text of a run, and no host reads :error.
+      (println (str "map layer " nm " failed: " (ex-message e)))
       {:model nm :error (ex-message e)})))
 
 (defn ^:async run-map-layer-models
@@ -1827,6 +1874,25 @@
            (trace/def-end! e)
            (throw e))))))
 
+(defn- result-rows
+  "The rows of a run `result`. On the JVM, the metadata of a map layer keeps
+   the dataset that went into it."
+  [result]
+  #?(:clj (let [layer? (fn [x] (and (map? x) (:layer x)))
+                sink (cond (layer? result) result
+                           (and (vector? result) (= 1 (count result)) (layer? (first result)))
+                           (first result))]
+            (or (some-> sink meta :dataset) result))
+     :cljs result))
+
+(defn- print-row-failures!
+  "Prints one line when rows of `result` carry :error. The row-error trace
+   events name each row."
+  [result]
+  (when-let [{:keys [failed-rows total-rows first-error]} (row-errors (result-rows result))]
+    (println (str failed-rows " of " total-rows " rows failed. The first error: "
+                  first-error))))
+
 (defn ^:async run-file
   "Evaluate the .cg source `text` and run one model. Gives {:model :result :layers}, a Promise on cljs.
   `opts`: :model, :file, :grammar-wasm, :map-layers (see run-map-layer-models); others go to run-model."
@@ -1858,6 +1924,7 @@
              layers (when layers?
                       #?(:clj (run-map-layer-models names nm file-ns run-opts)
                          :cljs (await (run-map-layer-models names nm file-ns run-opts))))]
+         (print-row-failures! result)
          (cond-> {:model nm :result result}
            layers? (assoc :layers layers)))))))
 
@@ -1944,6 +2011,62 @@
                                         "gm"))))))
 
 #?(:cljs
+   (defn- string-end
+     "The index of the quote that closes the string whose text starts at `i`."
+     [text i]
+     (let [n (count text)]
+       (loop [i i]
+         (cond
+           (>= i n)                    n
+           (= "\\" (.charAt text i))   (recur (+ i 2))
+           (= "\"" (.charAt text i))   i
+           :else                       (recur (inc i)))))))
+
+#?(:cljs
+   (defn- line-end [text i]
+     (let [j (.indexOf text "\n" i)] (if (neg? j) (count text) j))))
+
+#?(:cljs
+   (defn- form-end
+     "The index after the list that opens at `start` in `text`. It skips
+      strings, comments and character literals."
+     [text start]
+     (let [n (count text)]
+       (loop [i (inc start) depth 1]
+         (if (or (zero? depth) (>= i n))
+           i
+           (let [c (.charAt text i)]
+             (cond
+               (= c "\\") (recur (+ i 2) depth)
+               (= c "\"") (recur (inc (string-end text (inc i))) depth)
+               (= c ";")  (recur (line-end text i) depth)
+               (= c "(")  (recur (inc i) (inc depth))
+               (= c ")")  (recur (inc i) (dec depth))
+               :else      (recur (inc i) depth))))))))
+
+#?(:cljs
+   (defn- await-load-modules
+     "`text` with each (run/load-module ...) call in (await ...), because a
+      module loads in a Promise on the JS runtime. The path can be any form.
+      A call in a string or a comment stays as it is."
+     [text]
+     (let [n       (count text)
+           marker  "(run/load-module"
+           marker? (fn [i] (and (.startsWith text marker i)
+                                (some? (re-find #"\s" (.charAt text (+ i (count marker)))))))]
+       (loop [i 0 from 0 out ""]
+         (if (>= i n)
+           (str out (.slice text from))
+           (let [c (.charAt text i)]
+             (cond
+               (= c "\\") (recur (+ i 2) from out)
+               (= c "\"") (recur (inc (string-end text (inc i))) from out)
+               (= c ";")  (recur (line-end text i) from out)
+               (marker? i) (let [j (form-end text i)]
+                             (recur j j (str out (.slice text from i) "(await " (.slice text i j) ")")))
+               :else      (recur (inc i) from out))))))))
+
+#?(:cljs
    (defn- module-js
      "The JS of a module: an async function of its namespace object and aliases.
       The namespace object has a getter for each def, which reads it once it runs."
@@ -1954,8 +2077,7 @@
                                       (str "\"" m "\": {get: () => typeof " m " === \"undefined\" ? undefined : " m
                                            ", enumerable: true, configurable: true}")))
                                   (module-def-names text)))
-           body (str/replace text #"\(run/load-module\s+(\"[^\"]+\")\)"
-                             "(await (run/load-module $1))")]
+           body (await-load-modules text)]
        (str "(async function (__cg_ns" (str/join (map (fn [a] (str ", " a)) alias-params)) ") {\n"
             "Object.defineProperties(__cg_ns, {" getters "});\n"
             (compile-cg-js body) "\n})"))))
@@ -1999,6 +2121,51 @@
                        (fn [munged] (unchecked-get (module-namespace ns-name) munged)))))
 
 #?(:cljs
+   (defn- skipped-spans
+     "The [start end] of each ; comment, #_ form and (comment ...) form of
+      `text`. It skips strings and character literals."
+     [text]
+     (let [n (count text)]
+       (loop [i 0 depth 0 skip nil spans []]
+         (if (>= i n)
+           spans
+           (let [c (.charAt text i)]
+             (cond
+               (= c "\\") (recur (+ i 2) depth skip spans)
+               (= c "\"") (recur (inc (string-end text (inc i))) depth skip spans)
+               (= c ";") (let [e (line-end text i)]
+                           (recur e depth skip (if skip spans (conj spans [i e]))))
+               (and (nil? skip) (= c "#") (= "_" (.charAt text (inc i))))
+               (let [j (+ i 2 (count (re-find #"^\s*" (subs text (+ i 2)))))]
+                 (recur j depth
+                        (when (and (< j n) (str/includes? "([{" (.charAt text j))) [i depth])
+                        spans))
+               (str/includes? "([{" c)
+               (recur (inc i) (inc depth)
+                      (or skip (when (re-find #"^\(comment[\s)]" (subs text i (+ i 9))) [i depth]))
+                      spans)
+               (str/includes? ")]}" c)
+               (let [d (dec depth)]
+                 (if (and skip (= d (second skip)))
+                   (recur (inc i) d nil (conj spans [(first skip) (inc i)]))
+                   (recur (inc i) d skip spans)))
+               :else (recur (inc i) depth skip spans))))))))
+
+#?(:cljs
+   (defn- load-module-paths
+     "The path of each (run/load-module \"x\") form of `text` that can run: a
+      form in a comment, a #_ form or a (comment ...) form does not run on the
+      JVM."
+     [text]
+     (let [spans (skipped-spans text)]
+       (keep (fn [m]
+               (let [at (.-index m)]
+                 (when-not (some (fn [[s e]] (and (<= s at) (< at e))) spans)
+                   (aget m 1))))
+             (js/Array.from
+              (.matchAll text (js/RegExp. "\\(run/load-module\\s+\"([^\"]+)\"\\)" "g")))))))
+
+#?(:cljs
    (defn- ^:async register-dep-ops!
      "Registers the ops of each module that `text` loads with run/load-module,
       and of the modules that those load, with no run. A rung binds its args
@@ -2006,7 +2173,7 @@
       load-module calls of the module run only after the compile. `seen` is an
       atom of the visited paths, which ends a cycle."
      [text seen]
-     (doseq [[_ path] (re-seq #"\(run/load-module\s+\"([^\"]+)\"\)" text)]
+     (doseq [path (load-module-paths text)]
        (when-not (or (contains? @seen path) (get @module-loads path))
          (swap! seen conj path)
          (let [dep     (await (read-module-text path))
@@ -2024,7 +2191,8 @@
          (throw (ex-info (str "Module must start with (ns ...) form: " path)
                          {:path path})))
        (let [info {:ns-name ns-name :path path}]
-         (swap! module-loads assoc path info)
+         ;; load-module compares the text, so that an edited module loads again.
+         (swap! module-loads assoc path (assoc info :text text))
          (try
            (await (register-dep-ops! text (atom #{path})))
            ;; The aliases first: the threading macros resolve them while
@@ -2043,10 +2211,14 @@
    (defn ^:async load-module
      "Load a .cg module (it must start with an (ns ...) form) on the JS runtime into
       its own namespace object. Resolves to {:ns-name :path}, at once when the path
-      is loaded or loading. Reads the file with the reader of set-module-reader!."
+      is loading or is loaded with the same text, as the JVM load-module skips an
+      unchanged module. Reads the file with the reader of set-module-reader!."
      [path]
-     (or (get @module-loads path)
-         (await (load-module-text! path (await (read-module-text path)))))))
+     (let [text (await (read-module-text path))
+           info (get @module-loads path)]
+       (if (and info (= text (:text info)))
+         (dissoc info :text)
+         (await (load-module-text! path text))))))
 
 #?(:cljs
    (defn- ^:async load-entry-module!
@@ -2065,7 +2237,7 @@
      "Load each module that `code` names in a (run/load-module \"x\") form, in
       order. The host calls this before it evaluates `code`."
      [code]
-     (doseq [[_ path] (re-seq #"\(run/load-module\s+\"([^\"]+)\"\)" code)]
+     (doseq [path (load-module-paths code)]
        (await (load-module path)))))
 
 #?(:clj

@@ -10,6 +10,7 @@
    analysis only when run/script-file names it."
   #?(:clj (:require [clojure.test :refer [deftest is]]
                     [clojure.java.io :as io]
+                    [clojure.string :as str]
                     [cg.cli :as cli]
                     [cg.run :as run]
                     [cg.test-runner :refer [after]])
@@ -64,6 +65,43 @@
              (delete-checked-file! f)
              (is (= 0 code))
              #?(:clj (is (nil? (run/script-file)) "nil outside a run"))))))
+
+
+#?(:clj
+   (do
+     (defn- temp-cg [text]
+       (let [f (java.io.File/createTempFile "cli" ".cg")]
+         (.deleteOnExit f) (spit f text) (.getPath f)))
+
+     (def ^:private plain-model
+       (str "(require '[cg.dataset :as ds])\n(require '[cg.feature :as f])\n"
+            "(require '[cg.geo :as geo])\n(require '[cg.macros :refer [table->]])\n"
+            "(def shapes (ds/->dataset {:geometry [(f/point 0 0)] :name [\"a\"]}))\n"
+            "(def buffered (table-> :shapes (geo/buffer 1.0)))"))
+
+     ;; On the branch each of these exits the JVM of the test run.
+     (deftest a-command-on-a-missing-file-gives-its-code
+       (is (= 1 (cli/show-model "/nope/missing.cg")))
+       (is (= 1 (cli/generate "/nope/missing.cg")))
+       (is (false? (cli/validate "/nope/missing.cg")))
+       (is (= 1 (cli/generate (temp-cg plain-model) {:binding "nope"}))))
+
+     (deftest show-model-finds-a-binding-by-its-name
+       (is (= 0 (cli/show-model (temp-cg plain-model) {:binding "buffered"}))))
+
+     (deftest show-model-reads-a-module-with-an-ns-form
+       (is (= 0 (cli/show-model
+                 (temp-cg (str "(ns probe.model (:require [cg.dataset :as ds] [cg.feature :as f]"
+                               " [cg.geo :as geo] [cg.macros :refer [table->]]))\n"
+                               "(def shapes (ds/->dataset {:geometry [(f/point 0 0)] :name [\"a\"]}))\n"
+                               "(def buffered (table-> :shapes (geo/buffer 1.0)))"))))))
+
+     (deftest a-ds-rung-generates-with-its-alias
+       (is (str/includes?
+            (with-out-str
+              (cli/generate (temp-cg (str/replace plain-model "(geo/buffer 1.0)"
+                                                  "(geo/buffer 1.0) (ds/summarize {:n :count})"))))
+            "(ds/summarize")))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (run_tests_and_exit_BANG_ "cg.cli-file-test")))))

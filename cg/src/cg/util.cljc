@@ -68,12 +68,14 @@
   (when (string? s)
     #?(:clj (try (Double/parseDouble s)
                  (catch NumberFormatException _ nil))
-       :cljs (cond
-               (re-matches #"[+-]?NaN" s) js/NaN
-               (re-matches #"[+-]?Infinity" s) (js/parseFloat s)
-               (re-matches #"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?" s)
-               (js/parseFloat s)
-               :else nil))))
+       ;; Double/parseDouble trims the string and reads a d or f suffix.
+       :cljs (let [t (.replace (.trim s) (js/RegExp. "(\\d|\\.)[dDfF]$") "$1")]
+               (cond
+                 (re-matches #"[+-]?NaN" t) js/NaN
+                 (re-matches #"[+-]?Infinity" t) (js/parseFloat t)
+                 (re-matches #"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?" t)
+                 (js/parseFloat t)
+                 :else nil)))))
 
 (defn try-catch
   "Return (f), or (on-error e) when f throws. On the JVM it catches Exception

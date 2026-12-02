@@ -1,0 +1,9 @@
+(ns test.mod-expr-user
+  "Fixture for load_module_test: a module that loads its dep from a path that
+   is not a string literal."
+  (:require [cg.run :as run]))
+
+(run/load-module (str "test/fixtures/modules/" "mod_expr_dep.cg"))
+(clojure.core/require '[test.mod-expr-dep :as dep])
+
+(def got dep/x)

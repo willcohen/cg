@@ -42,17 +42,25 @@
   [dir prefix hash layer]
   (str dir "/" prefix "-" layer "-" hash ".gpkg"))
 
+(defn- stale-name?
+  "True for the name of a cache file of `prefix` with a hash other than
+   `hash`. The name is the prefix, 8 hex digits and .gpkg or .edn. A longer
+   name that starts with the prefix is the file of another layer."
+  [n prefix hash]
+  (and (str/starts-with? n prefix)
+       (let [tail (subs n (count prefix))]
+         (and (re-matches #"^[0-9a-f]{8}\.(gpkg|edn)$" tail)
+              (not (str/starts-with? tail hash))))))
+
 (defn prune-stale!
-  "Delete the .gpkg and .edn files in `dir` whose name starts with
-   `prefix` and does not contain `hash`. An error is ignored, because a
-   failed prune must not fail a run."
+  "Delete the .gpkg and .edn files in `dir` of the layer of `prefix` whose
+   hash is not `hash`. An error is ignored, because a failed prune must not
+   fail a run."
   [dir prefix hash]
   (util/try-catch
    (fn []
      (doseq [n (util/list-file-names dir)]
-       (when (and (str/starts-with? n prefix)
-                  (or (str/ends-with? n ".gpkg") (str/ends-with? n ".edn"))
-                  (not (str/includes? n hash)))
+       (when (stale-name? n prefix hash)
          (util/delete-file! (str dir "/" n)))))
    (fn [_] nil)))
 
@@ -146,8 +154,8 @@
 ;; that changes the result. With no :crs, the first geometry gives it, and a
 ;; result with no CRS is stored as EPSG:4326.
 ;; A miss reads the file back, because a hit and a miss must give the same
-;; rows. The GeoPackage write is JVM only. In a browser, the checkpoint
-;; computes the result and stores nothing.
+;; rows. The GeoPackage write is JVM only. On JS, the checkpoint computes the
+;; result and stores nothing.
 (defn ^:op checkpoint
   {:outputs {:result {:type :dataset :role :table}}}
   [^:table ^{:type :dataset} rows
@@ -158,15 +166,15 @@
         side      (sidecar-path path)
         run-opts  (select-keys spec [:timeout-ms])
         read-back (fn [] (ds/->dataset (read-rows path)))]
-    (util/make-dirs! (:dir spec))
+    (when (ds/write-gdal?) (util/make-dirs! (:dir spec)))
     (cond
       (and (util/file-exists? path) (util/file-exists? side))
       (do (println (str "  checkpoint " (last (str/split path #"/")) ": read"))
           (read-back))
 
-      (not (util/file-exists? (:dir spec)))
+      (not (ds/write-gdal?))
       (do (println (str "  checkpoint " (:prefix spec) "-" (:layer spec)
-                        ": computed, not stored (no file system)"))
+                        ": computed, not stored (this runtime writes no GeoPackage)"))
           (run/run-component component rows run-opts))
 
       :else

@@ -247,6 +247,13 @@
     (is (non-empty-geom-of-type? (geo/offset-line-string bend-line 1.0 :line) "LineString"))
     (is (non-empty-geom-of-type? (geo/merge-lines [seg-a seg-b]) "LineString"))))
 
+(deftest lines-that-do-not-touch-merge-into-a-multilinestring
+  (let [far (mk-line [[50 50] [60 50]] {:id "F"})
+        {:keys [seg-a seg-b]} (fx)
+        merged (geo/merge-lines [seg-a seg-b far])]
+    (is (non-empty-geom-of-type? merged "MultiLineString"))
+    (is (= 5 (feature/coordinate-count merged)) "3 of the joined line and 2 of the far one")))
+
 ;; The JS runtime builds a Point through wasmts.geom.fromFlat, which takes a
 ;; dimension. The Coordinate route it replaced stopped at XYZ, so the 4-arity
 ;; dropped the measure while the JVM kept it through CoordinateXYZM.
@@ -359,8 +366,17 @@
 (deftest update-geometry-and-update-properties-apply-a-fn
   (let [{:keys [square-a]} (fx)]
     (is (< 100.0 (geo/area (feature/geometry (feature/update-geometry square-a #(geo/buffer % 1))))))
+    (is (< 100.0 (geo/area (feature/geometry (feature/update-geometry square-a geo/buffer 1))))
+        "the args after f go to f")
     (is (= {:id "A" :zone "R1"}
            (feature/properties (feature/update-properties square-a #(assoc % :zone "R1")))))))
+
+#?(:cljs
+   (deftest ^:async a-transform-after-a-shutdown-starts-proj-again
+     (let [pt (feature/point -71.06 42.36)]
+       (await (geo/transform-geom pt "EPSG:4326" "EPSG:2249"))
+       (await (geo/shutdown-proj!))
+       (is (> (abs (geo/x (await (geo/transform-geom pt "EPSG:4326" "EPSG:2249")))) 1000.0)))))
 
 #?(:cljs (defn ^:async teardown! [] (await (geo/shutdown-proj!))))
 

@@ -21,9 +21,10 @@
    (defn extract-models-from-context
      "The Flow Graph models bound in the `user` namespace of the SCI context
      `sci-ctx`, as a map of symbol -> model."
-     [sci-ctx]
+     ([sci-ctx] (extract-models-from-context sci-ctx 'user))
+     ([sci-ctx ns-sym]
      (let [env (:env sci-ctx)]
-       (->> (get-in @env [:namespaces 'user])
+       (->> (get-in @env [:namespaces ns-sym])
             (filter (fn [[k _v]] (symbol? k)))
             (map (fn [[k v]]
                    [k (if (instance? sci.lang.Var v)
@@ -31,7 +32,17 @@
                         v)]))
             (filter (fn [[_k v]]
                       (model/model? v)))
-            (into {})))))
+            (into {}))))))
+
+#?(:clj
+   (defn- file-ns
+     "The namespace that the (ns ...) form at the top of `code-str` names,
+     else user."
+     [code-str]
+     (let [form (try (read-string code-str) (catch Exception _ nil))]
+       (if (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
+         (second form)
+         'user))))
 
 #?(:clj
    (defn extract-models-from-string
@@ -41,7 +52,7 @@
      (let [ctx (dsl/create-cg-context)
            result (run/eval-cg* ctx code-str)]
        {:result result
-        :models (extract-models-from-context ctx)
+        :models (extract-models-from-context ctx (file-ns code-str))
         :context ctx})))
 
 #?(:clj

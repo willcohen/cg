@@ -98,7 +98,13 @@ async function main() {
     // show-model, generate and validate evaluate the file as global code,
     // where a load-module call cannot wait for its module.
     if (filePath && fs.existsSync(filePath)) {
-      await cg.run.load_deps_BANG_(fs.readFileSync(filePath, 'utf8'));
+      const text = fs.readFileSync(filePath, 'utf8');
+      await cg.run.load_deps_BANG_(text);
+      // The eval registers each ^:op defn through the parser. The regex is
+      // op-marker of run.cljc.
+      if (/\^:op\b/.test(text)) {
+        await cg.parser.init_BANG_();
+      }
     }
   }
 

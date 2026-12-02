@@ -1,0 +1,9 @@
+(ns test.mod-alias
+  "A module whose rung head uses an alias of its own ns form."
+  (:require [cg.geo :as g]
+            [cg.feature :as f]
+            [cg.macros :refer [item->]]))
+
+(def pts [(f/point 0 0)])
+
+(def grown (item-> :pts (g/buffer 1)))

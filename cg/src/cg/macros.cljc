@@ -41,15 +41,32 @@
   [alias-sym full-ns-sym]
   (swap! namespace-aliases assoc alias-sym full-ns-sym))
 
+#?(:clj
+   (defonce ^:private sci-alias-resolver
+     ;; A fn of an alias that gives its namespace in the SCI namespace that
+     ;; evaluates the macro, or nil. cg.run sets it, because this ns cannot
+     ;; reach the SCI context.
+     (atom (constantly nil))))
+
+#?(:clj
+   (defn set-sci-alias-resolver!
+     "Set the fn that resolve-alias asks first: a fn of an alias symbol that
+      gives the namespace symbol of that alias in the current SCI namespace,
+      or nil. SCI does not copy this fn, so a .cg file cannot call it."
+     [f]
+     (reset! sci-alias-resolver f)))
+
 (defn- resolve-alias
   "The full namespace for an alias, or `ns-sym` itself when it is not an
-  alias. Registered aliases come first, then the aliases of *ns* (JVM only)."
+  alias. On the JVM the aliases of the SCI namespace that evaluates the macro
+  come first, such as those of a module's ns form. Then the registered
+  aliases, then the aliases of *ns* (JVM only)."
   [ns-sym]
   (or
+   #?(:clj (@sci-alias-resolver ns-sym) :cljs nil)
    (get @namespace-aliases ns-sym)
    #?(:clj
-      ;; *ns* does not hold the aliases of .cg code, because SCI keeps them. On the
-      ;; JVM, a rung head can use only an alias from the require of cg.dsl.
+      ;; *ns* does not hold the aliases of .cg code, because SCI keeps them.
       (let [current-ns *ns*]
         (when (instance? clojure.lang.Namespace current-ns)
           (when-let [aliased-ns (get (ns-aliases current-ns) ns-sym)]
@@ -223,8 +240,9 @@
                 (get-info (str ns-name "/" s))))))))
 
 (defn- parse-regular-operation-form
-  "`parse-operation-form` for a list that is not a when-row. When the arg count
-   equals the schema param count, a last map literal is a positional arg."
+  "`parse-operation-form` for a list that is not a when-row. A last map
+   literal is options only for an op that declares :params, and only when the
+   arg count is more than the param count. Else it is a positional arg."
   [form]
   (let [op-fn (first form)
         args (rest form)
@@ -259,7 +277,9 @@
                                  (= (count args) param-count))
                             [args {}]
 
-                            (and (pos? (count args))
+                            ;; An op with no :params has no option names, and
+                            ;; the JS macro reads the map as an arg too.
+                            (and param-count
                                  (map? (last args))
                                  (> (count args) 1))
                             [(butlast args) (last args)]
@@ -497,6 +517,29 @@
            (= "when-row" (util/unq-name h))
            (and (= "filter" h) (= "map" (form-kind (nth items 1 nil))))))
 
+     (defn- lift-args
+       "`items` (a head and its args) as a vector with each non-literal arg
+        replaced by the placeholder cg$arg$<i>. Pushes each lifted form onto
+        `forms`."
+       [items forms]
+       (into [(first items)]
+             (map (fn [a]
+                    (if (literal-arg? a)
+                      a
+                      (do (.push forms a)
+                          (str "cg$arg$" (dec (.-length forms)))))))
+             (rest items)))
+
+     (defn- lift-when-row-body
+       "A when-row rung `items` with the args of its body lifted, so that a
+        local in the body is its value, as in the args of any other rung."
+       [op items forms]
+       (let [body (nth items 2 nil)
+             body-items (when (= "list" (form-kind body)) (form-items body))]
+         (if (and body-items (not (every? literal-arg? (rest body-items))))
+           (conj (vec (take 2 items)) (lift-args body-items forms))
+           op)))
+
      (defn- lift-rung-args
        "Replace each non-literal rung argument with the placeholder cg$arg$<i>.
         Returns [operations forms], with the lifted forms in placeholder order."
@@ -504,19 +547,13 @@
        (let [forms #js []
              ops (mapv (fn [op]
                          (let [items (when (= "list" (form-kind op)) (form-items op))
-                               h (symbol-head items)
-                               args (rest items)]
-                           (if (or (nil? h)
-                                   (keeps-its-args? h items)
-                                   (every? literal-arg? args))
-                             op
-                             (into [(first items)]
-                                   (map (fn [a]
-                                          (if (literal-arg? a)
-                                            a
-                                            (do (.push forms a)
-                                                (str "cg$arg$" (dec (.-length forms)))))))
-                                   args))))
+                               h (symbol-head items)]
+                           (cond
+                             (nil? h) op
+                             (or (= "when" h) (= "when-row" (util/unq-name h)))
+                             (lift-when-row-body op items forms)
+                             (or (keeps-its-args? h items) (every? literal-arg? (rest items))) op
+                             :else (lift-args items forms))))
                        operations)]
          [ops (vec forms)]))
 
@@ -547,8 +584,15 @@
         :table) on the JS runtime. `compile-expr` compiles source text to JS."
        [mode compile-expr]
        (fn [_form env data-ref & operations]
-         (let [[ops forms] (lift-rung-args operations)]
-           (model->create-call (build-threading-model mode (= mode :table) data-ref ops)
+         ;; build-threading-model reads a last map as the config, and squint's
+         ;; map? is false for the compiler's map.
+         (let [config (when (and (> (count operations) 1)
+                                 (= "map" (form-kind (last operations))))
+                        (into {} (map (fn [[k v]] [(decode-kw k) (decode-kw v)]))
+                              (compiler-map->pairs (last operations))))
+               [ops forms] (lift-rung-args (if config (butlast operations) operations))]
+           (model->create-call (build-threading-model mode (= mode :table) data-ref
+                                                      (cond-> ops config (conj config)))
                                (when (seq forms) (arg-values-js forms env compile-expr))))))))
 
 ;; The JVM expansion syntax-quotes model/create-model, which resolves to

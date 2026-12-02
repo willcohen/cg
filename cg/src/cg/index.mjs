@@ -47,5 +47,6 @@ import * as trace_js from './trace_js.mjs';  // JS-local trace stream
 import * as run from './run.mjs';  // Flow-based execution
 import * as cli from './cli.mjs';  // CLI integration
 import * as dataset from './dataset.mjs';  // Dataset operations
+import * as parser from './parser/core.mjs';  // The parser that registers an ^:op defn
 
-export { util, feature, geo, io, model, macros, codegen, introspect, metadata, dsl, flow, trace_js, run, cli, dataset };
+export { util, feature, geo, io, model, macros, codegen, introspect, metadata, dsl, flow, trace_js, run, cli, dataset, parser };

@@ -250,9 +250,6 @@
                          :message (.getMessage e)})
            (throw e))
          (finally
-           ;; Let the trace mult drain the events in flight before the file
-           ;; writer closes.
-           (Thread/sleep 50)
            (trace/close-file-writer! trace-session))))))
 
 #?(:cljs

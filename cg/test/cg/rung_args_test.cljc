@@ -16,6 +16,7 @@
                     [cg.geo :as geo]
                     [cg.dataset :as ds]
                     [cg.feature :as feature]
+                    [cg.macros :as macros]
                     [cg.test-runner :refer [after]])
      :cljs (:require [cljs.test :refer [deftest is]]
                      ["../../src/cg/run.mjs" :as run]
@@ -107,6 +108,18 @@
 (deftest a-literal-map-argument-is-a-map
   (after (run/run-model (run/eval-cg map-arg-src) {:rows (rows-dataset)} {})
          check-map-arg!))
+
+;; The JS macro reads the map of the compiler as an arg already: squint map?
+;; is false for it.
+#?(:clj
+   (deftest a-last-map-is-options-only-for-an-op-with-params
+     (feature/register-operation! "test.rung-args/no-schema" {:type :transformer})
+     (feature/register-operation! "test.rung-args/with-params"
+                                  {:type :transformer :params [{:name :n}]})
+     (is (= {:args [1 {:k 2}]}
+            (:params (macros/parse-operation-form '(test.rung-args/no-schema 1 {:k 2})))))
+     (is (= {:n 1 :k 2}
+            (:params (macros/parse-operation-form '(test.rung-args/with-params 1 {:k 2})))))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (parser/init! nil)))

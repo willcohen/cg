@@ -103,11 +103,11 @@
     (is (= (mg/normalize-code code1) (mg/normalize-code code2)))))
 
 (deftest a-group-op-keeps-its-call
-  (is (= "(table-> :pts\n  (dataset/transform-crs \"EPSG:4326\" \"EPSG:3857\"))"
+  (is (= "(table-> :pts\n  (ds/transform-crs \"EPSG:4326\" \"EPSG:3857\"))"
          (mg/flow-graph->cg-code (transform-crs-model)))))
 
 (deftest a-when-row-keeps-its-predicate-and-body
-  (is (= "(table-> :pts\n  (when-row {:row-count-gt 0 :on-miss :drop} (dataset/head 1)))"
+  (is (= "(table-> :pts\n  (when-row {:row-count-gt 0 :on-miss :drop} (ds/head 1)))"
          (mg/flow-graph->cg-code (when-row-model)))))
 
 (deftest test-table-macro-code-generation

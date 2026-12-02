@@ -8,10 +8,12 @@
   "The cg.util fns that a .cg model calls: deep-merge, log, warn and error."
   #?(:clj (:require [clojure.string :as str]
                     [clojure.test :refer [deftest is]]
-                    [cg.util :as util])
+                    [cg.util :as util]
+                    [cg.math :as math])
      :cljs (:require [clojure.string :as str]
                      [cljs.test :refer [deftest is]]
                      ["../../src/cg/util.mjs" :as util]
+                     ["../../src/cg/math.mjs" :as math]
                      ["./test_runner.mjs" :refer [run_tests_and_exit_BANG_]])))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -52,5 +54,17 @@
     (let [[out err] (streams #(f "no frontage" "p-7"))]
       (is (= "" out))
       (is (str/includes? err "no frontage p-7")))))
+
+
+(deftest parse-double-reads-what-the-jvm-parser-reads
+  (is (= 4.5 (util/parse-double " 4.5")))
+  (is (= 4.5 (util/parse-double "4.5d"))))
+
+
+(deftest copy-sign-and-rint-agree-on-both-runtimes
+  (is (== 5 (math/copy-sign 5 0)) "a sign of 0 keeps the magnitude")
+  (is (== -5 (math/copy-sign 5 -2)))
+  (is (== 2 (math/rint 2.5)) "a tie goes to the even integer")
+  (is (== -4 (math/rint -3.5))))
 
 #?(:cljs (run_tests_and_exit_BANG_ "cg.util-test"))

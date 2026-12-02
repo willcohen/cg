@@ -46,6 +46,12 @@
   #?(:clj (count m)
      :cljs (count (js/Object.keys m))))
 
+(defn- node-positions
+  "The :pos of each node of the metadata `nodes`, by x."
+  [nodes]
+  (sort-by first (map (fn [k] (vec (get (get nodes k) :pos)))
+                      #?(:clj (keys nodes) :cljs (js/Object.keys nodes)))))
+
 (defn- buffer-model []
   #?(:clj (do (run/reset-context!)
               (run/eval-cg "(require '[cg.macros :refer [item->]])
@@ -104,8 +110,14 @@
     (is (str/includes? generated-code ":viewport"))
 
     (let [reparsed (metadata/split-code-and-metadata generated-code)]
-      (is (= 2 (entry-count (:nodes (:metadata reparsed))))
+      (is (= [[100 100] [250 100]] (node-positions (:nodes (:metadata reparsed))))
           "Should preserve node positions"))))
+
+
+(deftest the-last-cgproj-tag-splits-the-file
+  (let [{:keys [code]} (metadata/split-code-and-metadata
+                        ";; the tag ^:cgproj ends a file\n(def a 1)\n^:cgproj\n{:nodes {}}")]
+    (is (str/includes? code "(def a 1)") code)))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (run_tests_and_exit_BANG_ "cg.metadata-test")))))

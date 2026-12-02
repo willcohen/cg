@@ -6,8 +6,8 @@
 
 (ns cg.run.fusion-test
   #?(:clj (:require [clojure.test :refer [deftest is testing]]
-                    [clojure.string :as str]
                     [cg.run.fusion :as fusion]
+                    [cg.test-runner :refer [collect-events]]
                     [cg.feature :as f])
      :cljs (:require [cljs.test :refer [deftest is testing]]
                      ["../../../src/cg/run/fusion.mjs" :as fusion]
@@ -38,16 +38,19 @@
     (is (nil? (-> results second :error)) "row 1 has no :error")))
 
 #?(:clj
-   (deftest apply-row-chain-diag-names-the-row-by-its-id-keys
+   (deftest a-failed-row-is-a-row-error-event-named-by-its-id-keys
      (let [boom (fn [_] (throw (ex-info "boom" {})))
-           row  {:PID "p-7" :LOT_ID "m-1" :id "i-1"}]
-       (testing "the row-fn's :row-id-keys metadata picks the id in the DIAG line"
+           row  {:PID "p-7" :LOT_ID "m-1" :id "i-1"}
+           row-errors (fn [f] (filterv #(= "row-error" (:kind %)) (collect-events f)))]
+       (testing "the row-fn's :row-id-keys metadata picks the id of the event"
+         (let [[e :as es] (row-errors #(fusion/apply-row-chain row [(with-meta boom {:row-id-keys [:PID]})]))]
+           (is (= 1 (count es)))
+           (is (= "p-7" (:row-id e)))
+           (is (= "boom" (:message e)))))
+       (testing "with no :row-id-keys, the event reads :id, and nothing prints"
          (let [out (with-out-str
-                     (fusion/apply-row-chain row [(with-meta boom {:row-id-keys [:PID]})]))]
-           (is (str/includes? out "row-id= p-7") out)))
-       (testing "with no :row-id-keys, the DIAG line reads :id"
-         (let [out (with-out-str (fusion/apply-row-chain row [boom]))]
-           (is (str/includes? out "row-id= i-1") out))))))
+                     (is (= "i-1" (:row-id (first (row-errors #(fusion/apply-row-chain row [boom])))))))]
+           (is (= "" out)))))))
 
 #?(:clj
    (deftest topology-retry-repairs-geometry-when-an-op-declares-no-reads
