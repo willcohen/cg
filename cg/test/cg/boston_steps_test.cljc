@@ -15,6 +15,7 @@
                      [clojure.string :as str]
                      ["../../src/cg/feature.mjs" :as feature]
                      ["../../src/cg/run.mjs" :as run]
+                     ["../../src/cg/dataset.mjs" :as ds]
                      ["./wasmts_setup.mjs" :refer [init_wasmts_BANG_]]
                      ["./test_runner.mjs" :refer [run_tests_and_exit_BANG_]])))
 
@@ -41,6 +42,23 @@
       (is (fn? (cg-value n)) n)
       (is (nil? (feature/get-operation-info n)) n))))
 
+;; The main record of a condominium has no living area. Its units do.
+(deftest the-roll-up-sums-the-living-area
+  (let [ds (cg-value "cg.dataset/->dataset")
+        roll-up (cg-value "boston/roll-up-parcels")
+        implied (cg-value "boston/lu-implied-units")
+        out (roll-up (ds [{:MAP_PAR_ID "1" :LU "CM" :LIVING_AREA nil}
+                          {:MAP_PAR_ID "1" :LU "CD" :LIVING_AREA 1000.0}
+                          {:MAP_PAR_ID "1" :LU "CD" :LIVING_AREA 1100.0}])
+                     implied)]
+    (is (= [2100.0] (map :SUM_LIVING_AREA out)))))
+
+(deftest a-street-segment-takes-the-street-name-of-the-parcels
+  (let [f (cg-value "boston/sam-street-name")]
+    (is (= "CROMWELL RD" (f {:st_name "CROMWELL" :st_type "Rd"})))
+    (is (= "N BEACON ST" (f {:pre_dir "N" :st_name "BEACON" :st_type "ST" :suf_dir ""})))
+    (is (= "OAK XX" (f {:st_name "OAK" :st_type "xx"})) "a type with no crosswalk stays")))
+
 (deftest the-flat-row-keeps-the-cumulative-side-setback
   (let [rules  (cg-value "boston/boston-current-rules")
         row    {:edges [{:edge-type :side :setback 4.0} {:edge-type :side :setback 6.5}
@@ -52,5 +70,6 @@
                   ((cg-value "cg.zoning/result-columns") rules values {}))))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
+             (.then (fn [_] (ds/init-arquero!)))
              (.then (fn [_] (run/load-module boston)))
              (.then (fn [_] (run_tests_and_exit_BANG_ "cg.boston-steps-test")))))

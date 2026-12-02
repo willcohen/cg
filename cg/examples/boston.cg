@@ -56,9 +56,9 @@
   {:url (str gis-base "FY26_Parcels_Detailed/FeatureServer/0")
    :opts {:out-fields (str "MAP_PAR_ID,PID,ST_NUM,ST_NAME,UNIT_NUM,LU,LU_DESC,"
                            "RES_UNITS,COM_UNITS,GROSS_AREA,LIVING_AREA,LAND_SF,"
-                           "YR_BUILT,BLDG_SEQ,NUM_BLDGS,OWN_OCC")
+                           "YR_BUILT,BLDG_SEQ,NUM_BLDGS,OWN_OCC,RES_FLOOR")
           :result-record-count 2000}
-   :version "fy26-2026-10-02"
+   :version "fy26-2026-11-30"
    :cache-dir cache-dir})
 
 (def buildings-spec
@@ -233,6 +233,9 @@
    :pointed-lot-max-angle-deg        80.0
    :pointed-lot-min-rear-length      10.0
    :construct-imaginary-rear?        true
+   ;; Article 2, "Lot Line, Rear": a rear lot line is partly opposite the
+   ;; primary front, therefore a lot can have none.
+   :fallback-rear                    false
    ;; Article 2, "Lot Line, Primary Front". A center line is half the
    ;; right-of-way from the lot line.
    :primary-front-selector           :address-street
@@ -257,6 +260,21 @@
    :split-min-coarse                 6.0
    :pointed-rear-step                0.5
    :pointed-rear-max                 500
+   ;; A modeling choice, not a value of Article 2: the footprint layer and
+   ;; the parcel layer do not align exactly, therefore a building that is
+   ;; not the main building counts toward a lot when half of its footprint
+   ;; or more is on the lot.
+   :min-share-on-lot                 0.5
+   ;; A modeling choice, not a value of Article 2: under that share, a
+   ;; building still counts when its part on the lot is wider than 3 ft. A
+   ;; narrower part is an offset of the two layers.
+   :sliver-max-width                 3.0
+   ;; Article 2, "Buildings not parallel to Lot Lines".
+   :non-parallel-wall-share          0.75
+   :wall-merge-angle-deg             5.0
+   ;; Article 2 gives no tolerance for "parallel", and a footprint or a lot
+   ;; line is rarely exact.
+   :parallel-wall-tolerance-deg      5.0
    ;; The areas are in square feet. A one-story shed or garage is lower than
    ;; :max-height, and a two-story building is higher.
    :coverage-exempt-structure        {:max-area                 120.0
@@ -301,6 +319,8 @@
          (assoc r0
                 :EXIST_Total_Res_Units (reduce + 0.0 (map units rows))
                 :SUM_GROSS_AREA        (reduce + 0.0 (keep :GROSS_AREA rows))
+                ;; The main record of a condominium has no living area.
+                :SUM_LIVING_AREA       (reduce + 0.0 (keep :LIVING_AREA rows))
                 :N_RECORDS             (count rows)))))))
 
 ;; run-component gives these to run-model as :row-id-keys. The trace then
@@ -594,16 +614,17 @@
 (def parcel-identity-columns
   ["MAP_PAR_ID" "parcel_id" "PID" "fid" "ST_NUM" "ST_NAME" "UNIT_NUM" "nbhd"
    "LU" "LU_DESC" "RES_UNITS" "COM_UNITS" "GROSS_AREA" "LIVING_AREA"
-   "LAND_SF" "YR_BUILT" "BLDG_SEQ" "NUM_BLDGS" "OWN_OCC"
-   "N_RECORDS" "SUM_GROSS_AREA" "EXIST_Total_Res_Units"])
+   "LAND_SF" "YR_BUILT" "BLDG_SEQ" "NUM_BLDGS" "OWN_OCC" "RES_FLOOR"
+   "N_RECORDS" "SUM_GROSS_AREA" "SUM_LIVING_AREA" "EXIST_Total_Res_Units"])
 
 (def lot-analysis-columns
   ["lot_type" "is_corner" "is_through" "frontage_count"
    "street_edge_count" "lot_edge_count" "edge_method" "is_rectangular"
-   "lot_area" "street_frontage" "envelope_area"
+   "lot_area" "street_frontage" "lot_frontage" "envelope_area"
    "envelope_ratio" "building_coverage_area" "building_coverage_ratio"
    "building_coverage_excluded_count" "building_coverage_excluded_area"
    "is_buildings_analyzed" "main_building_footprint_area"
+   "accessory_building_footprint_area"
    "main_building_height" "calculated_far" "impervious_area" "pct_impervious"])
 
 (def boston-export-order
@@ -689,6 +710,7 @@
              {:label "Subdistrict" :value :primary-subdistrict}
              :lot-type
              {:label "Street frontage" :value :street-frontage :unit "ft"}
+             {:label "Lot frontage" :value :lot-frontage :unit "ft"}
              {:label "Building coverage" :value :actual-lot-coverage :format :percent}
              {:label "Impervious surface" :value :pct-impervious :unit "%"}]}))
 
