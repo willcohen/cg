@@ -977,11 +977,34 @@
                     dy (- (second q) (second p))]
                 (math/sqrt (+ (* dx dx) (* dy dy))))))))
 
+(defn widest-front
+  "Give the front edge with the largest :right-of-way-width, or nil for an empty
+   collection. The first coordinate of the edge breaks a tie. The function
+   does not use max-key, because max-key gives the last maximum, and the
+   result would change with the sequence of the input."
+  [fronts]
+  (first (sort-by (fn [e]
+                    (let [[x y] (first (geo/coordinates (:edge e)))]
+                      [(- (or (:right-of-way-width e) 0)) x y]))
+                  fronts)))
+
+(defn- primary-candidates
+  "Give the fronts that can be the primary front: each front of
+   :min-frontage-length or longer, or each front when no front is that long.
+   A short street edge is a piece of a divided frontage or a cut at a
+   corner. A building projects wider onto a diagonal cut than onto either
+   street, and the probe of a cut crosses the intersection."
+  [fronts thresholds]
+  (let [min-l       (threshold thresholds :min-frontage-length)
+        long-fronts (filterv #(>= (geo/length (:edge %)) min-l) fronts)]
+    (if (seq long-fronts) long-fronts fronts)))
+
 (defn qualifying-frontages
   "Select the street edges that count as frontage: the right-of-way is
    :min-front-street-width or wider, and the edge is :min-frontage-length
    or longer. An edge with no :right-of-way-width qualifies at any width. When no
-   street edge qualifies, the result is the widest street edge alone."
+   street edge qualifies, the result is the widest of the primary-candidates
+   alone."
   [street-edges thresholds]
   (let [min-w (threshold thresholds :min-front-street-width)
         min-l (threshold thresholds :min-frontage-length)
@@ -992,12 +1015,7 @@
                    street-edges)]
     (cond
       (seq q) q
-      (seq street-edges)
-      ;; The same selection as widest-front, which is defined later.
-      [(first (sort-by (fn [e]
-                         (let [[x y] (first (geo/coordinates (:edge e)))]
-                           [(- (or (:right-of-way-width e) 0)) x y]))
-                       street-edges))]
+      (seq street-edges) [(widest-front (primary-candidates street-edges thresholds))]
       :else [])))
 
 (defn same-street-frontage?
@@ -1189,17 +1207,6 @@
    ^{:type :map} thresholds]
   (:lot-type (classify-frontages edges-with-info thresholds)))
 
-(defn widest-front
-  "Give the front edge with the largest :right-of-way-width, or nil for an empty
-   collection. The first coordinate of the edge breaks a tie. The function
-   does not use max-key, because max-key gives the last maximum, and the
-   result would change with the sequence of the input."
-  [fronts]
-  (first (sort-by (fn [e]
-                    (let [[x y] (first (geo/coordinates (:edge e)))]
-                      [(- (or (:right-of-way-width e) 0)) x y]))
-                  fronts)))
-
 (defn geom-sort-key
   "Give a sort key for a geometry: the [x y] coordinate of its centroid.
    The first vertex of a ring changes with the sequence of the coordinates,
@@ -1254,13 +1261,14 @@
         street-edges       (filterv #(= :street (:abutting %)) edges-with-info)
         other-edges   (filterv #(not= :street (:abutting %)) edges-with-info)
         select-primary  (fn [fronts]
-                          (cond
-                            (fn? selector)
-                            (selector fronts parcel main-building)
-                            (and (= selector :most-building-frontage) main-building)
-                            (primary-by-building-width fronts main-building)
-                            :else
-                            (widest-front fronts)))
+                          (let [candidates (primary-candidates fronts thresholds)]
+                            (cond
+                              (fn? selector)
+                              (selector candidates parcel main-building)
+                              (and (= selector :most-building-frontage) main-building)
+                              (primary-by-building-width candidates main-building)
+                              :else
+                              (widest-front candidates))))
         centroid (first (geo/coordinates (geo/centroid parcel)))
         vertex-tol (threshold thresholds :vertex-tolerance)
         ;; A parcel can have more than one rear, because the test runs on
