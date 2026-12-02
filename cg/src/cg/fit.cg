@@ -1,0 +1,240 @@
+(ns cg.fit
+  "Shapes on a polygon: the faces of a polygon toward a set of lines, the
+   part of a polygon behind a shape, and the lines and the parts near a
+   line. The coordinates are planar.
+
+   A face is a run of walls of a polygon that face the same line. Its frame
+   (cg.grid/frame) has u along the face and n away from the polygon, at the
+   start of the face and at its point that is farthest out.
+
+   The options are the same in each fn: :min-width and :merge-angle (see
+   cg.parcel/building-walls).
+
+   A subtraction that throws runs again on the valid forms of its
+   geometries (geo/polygonal-difference). When that throws too, minus gives
+   nil, and so does each fn that needs its result."
+  (:require [cg.feature :as f]
+            [cg.geo :as geo]
+            [cg.grid :as grid]
+            [cg.math :as math]
+            [cg.run :as run]
+            [cg.util :as util]))
+
+(run/load-module "src/cg/parcel.cg")
+(clojure.core/require '[cg.parcel :as parcel])
+
+(defn- xy [p] [(double (nth p 0)) (double (nth p 1))])
+
+(defn ends
+  "The first point and the last point [x y] of the line `g`."
+  [g]
+  (let [cs (geo/coordinates g)] [(xy (first cs)) (xy (last cs))]))
+
+(defn midpoint
+  "The point halfway from [ax ay] to [bx by]."
+  [[ax ay] [bx by]]
+  [(/ (+ ax bx) 2.0) (/ (+ ay by) 2.0)])
+
+(defn- centroid-xy [g] (xy (first (geo/coordinates (geo/centroid g)))))
+
+(defn- side-toward
+  "The side, :left or :right, of the direction from `a` to `b` where the
+   point `c` is."
+  [[ax ay] [bx by] [cx cy]]
+  (if (pos? (- (* (- bx ax) (- cy ay)) (* (- by ay) (- cx ax)))) :left :right))
+
+(defn line-frame
+  "A frame on the line `line` from its first point to its last, with n
+   toward the centroid of `polygon` (`side` :in) or away from it (:out)."
+  [line polygon side]
+  (let [[a b] (ends line)
+        in    (side-toward a b (centroid-xy polygon))
+        s     (if (= side :in) in (if (= :left in) :right :left))]
+    (grid/frame a [(- (first b) (first a)) (- (second b) (second a))] s)))
+
+(defn minus
+  "`g` minus each geometry of `others` (geo/polygonal-difference), or nil
+   when a subtraction fails also on the valid forms."
+  [g others]
+  (reduce (fn [acc o] (or (geo/polygonal-difference acc o) (reduced nil))) g others))
+
+(defn- best-by
+  "The item of `xs` whose (f item) is `better?` than that of each other
+   item, the first one on a tie. An item with a nil (f item) comes last."
+  [better? f xs]
+  (first (reduce (fn [[_ kb :as best] x]
+                   (let [k (f x)]
+                     (if (or (nil? best) (and (some? k) (or (nil? kb) (better? k kb)))) [x k] best)))
+                 nil xs)))
+
+(defn min-by
+  "The item of `xs` with the smallest (f item), the first one on a tie. An
+   item with a nil (f item) comes last."
+  [f xs]
+  (best-by < f xs))
+
+(defn max-by
+  "The item of `xs` with the largest (f item), the first one on a tie. An
+   item with a nil (f item) comes last."
+  [f xs]
+  (best-by > f xs))
+
+(defn- facing-line
+  "The edge map of `edges`, maps with an :edge line, that a wall faces: the
+   first edge on the ray from `m`, the middle of the wall, along `out`, the
+   unit normal away from the polygon. nil when the ray meets no edge within
+   `reach`. A wall that is not parallel to its line can be nearer to
+   another line on average and face this one."
+  [edges m out reach]
+  (let [[mx my] m
+        [ox oy] out
+        ray   (f/linestring [[mx my] [(+ mx (* ox reach)) (+ my (* oy reach))]])
+        start (f/point mx my)
+        hits  (keep (fn [e]
+                      (let [x (geo/intersection ray (:edge e))]
+                        (when (and x (not (geo/empty? x)))
+                          {:d (geo/distance start x) :edge e})))
+                    edges)]
+    (:edge (min-by #(:d %) hits))))
+
+(defn- wall-frame
+  "{:frame :len :mid} of the wall `pts` of `polygon`: a frame with u along
+   the chord of the wall and n away from the polygon, at the point of the
+   wall that is farthest out. nil for a closed wall, whose chord is 0."
+  [pts polygon]
+  (let [a   (xy (first pts))
+        b   (xy (last pts))
+        d   [(- (first b) (first a)) (- (second b) (second a))]
+        len (math/hypot (first d) (second d))]
+    (when (pos? len)
+      (let [mid     (midpoint a b)
+            [nx ny] (:n (grid/frame a d :left))
+            inside? (geo/contains? polygon (f/point (+ (first mid) (* 0.5 nx))
+                                                    (+ (second mid) (* 0.5 ny))))
+            side    (if inside? :right :left)
+            fr      (grid/frame a d side)
+            dev     (reduce max 0.0 (map #(second (grid/to-frame fr %)) pts))
+            [ox oy] (:n fr)]
+        {:frame (grid/frame [(+ (first a) (* dev ox)) (+ (second a) (* dev oy))] d side)
+         :len   len
+         :mid   [(+ (first mid) (* dev ox)) (+ (second mid) (* dev oy))]}))))
+
+(defn- chord-length [pts]
+  (let [[ax ay] (xy (first pts)) [bx by] (xy (last pts))]
+    (math/hypot (- bx ax) (- by ay))))
+
+(defn- face-frame
+  "{:frame :len :tmin :depth} of the face `walls` of `polygon`, a run of
+   walls in the order of the ring, in the frame of its longest wall.
+   :tmin (0 or less) is the deepest recess of the face behind its line,
+   and :depth the depth of the polygon behind it."
+  [walls polygon]
+  (when-let [lf (wall-frame (max-by chord-length walls) polygon)]
+    (let [fr (:frame lf)
+          st (mapv #(grid/to-frame fr (xy %)) (mapcat identity walls))
+          s0 (reduce min (map first st))
+          s1 (reduce max (map first st))
+          t0 (reduce min (map second st))
+          t1 (reduce max (map second st))
+          fa (assoc fr :origin (grid/from-frame fr [s0 t1]))
+          tb (reduce min (map #(second (grid/to-frame fa (xy %))) (geo/coordinates polygon)))]
+      {:depth (- tb)
+       :frame fa
+       :len   (- s1 s0)
+       :tmin  (- t0 t1)})))
+
+(defn faces
+  "The faces of `polygon` toward the edge maps `edges`: each run of walls
+   that face the same edge (facing-line within `reach`) is one face. A wall
+   shorter than :min-width between two walls of one face joins it. Gives
+   {:frame :len :tmin :depth :edge} for each face, :edge nil when it faces
+   no edge."
+  [polygon edges reach opts]
+  (let [minw  (:min-width opts)
+        info  (mapv (fn [pts]
+                      (let [wf (wall-frame pts polygon)]
+                        {:pts    pts
+                         :short? (or (nil? wf) (< (:len wf) minw))
+                         :edge   (when wf (facing-line edges (:mid wf) (:n (:frame wf)) reach))}))
+                    (parcel/building-walls polygon (:merge-angle opts)))
+        same? (fn [run w] (and run (some? (:edge w)) (identical? (:edge w) (:edge run))))
+        step  (fn [[runs run pending] w]
+                (cond
+                  (:short? w)   [runs run (conj pending w)]
+                  (same? run w) [runs (update run :walls into (conj pending w)) []]
+                  :else         [(if run (conj runs run) runs) {:edge (:edge w) :walls [w]} []]))
+        [runs run pending] (reduce step [[] nil []] info)
+        runs  (if run (conj runs run) runs)
+        ;; The ring has no start, so the last run and the first run can be
+        ;; one face.
+        runs  (if (and (> (count runs) 1) (same? (first runs) {:edge (:edge (peek runs))}))
+                (into [(update (peek runs) :walls into (concat pending (:walls (first runs))))]
+                      (subvec runs 1 (dec (count runs))))
+                runs)]
+    (keep (fn [r]
+            (when-let [fr (face-frame (mapv :pts (:walls r)) polygon)]
+              (assoc fr :edge (:edge r))))
+          runs)))
+
+(defn hidden-zone
+  "The part of `polygon` straight behind `shape` as a person on the line
+   `line` sees it: the polygon within the width of the shape along the
+   line, past the nearest point of the shape to the line, minus the shape.
+   nil when the shape has no width or depth there, or when the subtraction
+   fails (see minus)."
+  [polygon shape line]
+  (let [fr   (line-frame line polygon :in)
+        bpts (mapv #(grid/to-frame fr %) (geo/coordinates shape))
+        lpts (mapv #(grid/to-frame fr %) (geo/coordinates polygon))
+        s0   (reduce min (map first bpts))
+        s1   (reduce max (map first bpts))
+        t0   (reduce min (map second bpts))
+        t1   (reduce max (map second lpts))]
+    (when (and (> s1 s0) (> t1 t0))
+      (minus (geo/intersection polygon (grid/rect->polygon fr {:s s0 :t t0 :w (- s1 s0) :h (- t1 t0)}))
+             [shape]))))
+
+(defn moved-line
+  "The line `line` of `polygon` moved `d` out from the polygon, at a right
+   angle to its chord."
+  [line polygon d]
+  (let [[nx ny] (:n (line-frame line polygon :out))]
+    (f/linestring (mapv (fn [p] (let [[x y] (xy p)] [(+ x (* d nx)) (+ y (* d ny))]))
+                        (geo/coordinates line)))))
+
+(defn hull-band
+  "The union of the convex hull of each pair [line other] of `pairs`: the
+   ground between each line and its other line. nil for no pair."
+  [pairs]
+  (geo/union (map (fn [[e l]] (geo/convex-hull (geo/union e l))) pairs)))
+
+(defn lines-near
+  "{:lines :distance} of the line `line` of `polygon`: the parts of the
+   lines `others` outside the polygon and within `reach` of the line, and
+   within `band` of the nearest of them. :distance is the nearest one. nil
+   when no line is within the reach, or when the subtraction of the
+   polygon fails (see minus)."
+  [line polygon others reach band]
+  (when-let [near (minus (geo/buffer line reach) [polygon])]
+    (let [parts (keep (fn [c]
+                        (let [x (util/try-catch #(geo/intersection c near) (fn [_] nil))]
+                          (when (and x (not (geo/empty? x)) (pos? (geo/length x)))
+                            {:g x :d (geo/distance line x)})))
+                      others)
+          d0    (when (seq parts) (reduce min (map :d parts)))]
+      (when d0
+        {:lines    (geo/union (mapv :g (filterv #(<= (:d %) (+ d0 band)) parts)))
+         :distance d0}))))
+
+(defn wide-parts-near
+  "The parts of `g` in `region` that are `min-width` wide or more (an
+   opening by half the width) and within `touch` of a line of `lines`, as
+   one geometry, or nil."
+  [g region lines min-width touch]
+  (let [r      (/ min-width 2.0)
+        opened (geo/buffer (geo/buffer g (- r)) r)
+        parts  (when-not (geo/empty? opened)
+                 (geo/polygons (geo/intersection opened region)))
+        kept   (filterv (fn [p] (some #(<= (geo/distance p %) touch) lines)) parts)]
+    (when (seq kept)
+      (geo/union kept))))
