@@ -531,3 +531,39 @@
     :end-cap-style     (get {:round 1 :flat 2 :square 3} (get opts :cap-style :round) 1)
     :join-style        (get {:round 1 :mitre 2 :bevel 3} (get opts :join-style :round) 1)
     :mitre-limit       (get opts :mitre-limit 5.0)}))
+
+(defn polygons
+  "Return the polygons of `g`: g itself, or the polygons of a multipolygon
+   or a collection, at any depth. nil, an empty geometry, a line and a
+   point give []."
+  [g]
+  (if (or (nil? g) (empty? g))
+    []
+    (let [kind (geometry-type g)]
+      (cond
+        (= kind "Polygon") [g]
+        (or (= kind "MultiPolygon") (= kind "GeometryCollection"))
+        (vec (mapcat (fn [i] (polygons (geometry-n g i))) (range (num-geometries g))))
+        :else []))))
+
+;; An overlay can give a collection of a polygon and a line where two shapes
+;; touch, and the next overlay refuses a collection of mixed dimension.
+(defn polygonal
+  "Return the area of `g`: g itself when it is a polygon or a multipolygon,
+   else the buffer of zero width of g, which keeps the polygons only."
+  [g]
+  (let [kind (geometry-type g)]
+    (if (or (= kind "Polygon") (= kind "MultiPolygon")) g (buffer g 0.0))))
+
+;; A ring that crosses or touches itself makes an overlay throw, and its
+;; valid form is the area that a reader of the ring means.
+(defn polygonal-difference
+  "Return the area of `a` minus `b` (see polygonal). An overlay that throws
+   runs again on the valid forms of the two geometries (make-valid). nil
+   when that throws too."
+  [a b]
+  (let [diff (fn [x y] (some-> (difference x y) polygonal))]
+    (try (diff a b)
+         (catch #?(:clj Exception :cljs :default) _
+           (try (diff (make-valid a) (make-valid b))
+                (catch #?(:clj Exception :cljs :default) _ nil))))))

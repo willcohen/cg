@@ -363,6 +363,33 @@
     (is (= 4.0 (geo/area (feature/get-geometry-from-map
                           (feature/set-geometry-field-meta row :bldg)))))))
 
+(deftest polygons-and-polygonal-give-the-area-of-a-geometry
+  (let [{:keys [square-a line-diag]} (fx)
+        far   (mk-poly [[20 20] [22 20] [22 22] [20 22] [20 20]] {})
+        multi (geo/union square-a far)
+        mixed (geo/union square-a (mk-line [[30 0] [40 0]] {}))]
+    (testing "polygons"
+      (is (= [] (geo/polygons nil)))
+      (is (= [] (geo/polygons line-diag)))
+      (is (= 1 (count (geo/polygons square-a))))
+      (is (= 2 (count (geo/polygons multi))))
+      (is (= [100.0] (mapv geo/area (geo/polygons mixed)))))
+    (testing "polygonal"
+      (is (= "GeometryCollection" (geo/geometry-type mixed)))
+      (is (= "Polygon" (geo/geometry-type (geo/polygonal mixed))))
+      (is (close? 100.0 (geo/area (geo/polygonal mixed))))
+      (is (identical? multi (geo/polygonal multi))))))
+
+;; A bow tie crosses itself at (5, 5), and a difference with it throws on
+;; both runtimes. Its valid form is two triangles of 25, and the square of 6
+;; covers 9 of each.
+(deftest polygonal-difference-runs-again-on-the-valid-forms
+  (let [{:keys [square-a]} (fx)
+        bow (mk-poly [[0 0] [10 10] [10 0] [0 10] [0 0]] {})
+        sq  (mk-poly [[2 2] [8 2] [8 8] [2 8] [2 2]] {})]
+    (is (close? 91.0 (geo/area (geo/polygonal-difference square-a sq))))
+    (is (close? 32.0 (geo/area (geo/polygonal-difference bow sq))))))
+
 (deftest update-geometry-and-update-properties-apply-a-fn
   (let [{:keys [square-a]} (fx)]
     (is (< 100.0 (geo/area (feature/geometry (feature/update-geometry square-a #(geo/buffer % 1))))))
