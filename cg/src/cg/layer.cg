@@ -1,12 +1,13 @@
 (ns cg.layer
   "What a dataset needs to be a layer of an analysis or of the map: the
    CRS of the dataset and its tag, a spatial index, a reprojection on the
-   worker pool, and the read of a cached layer. The caller gives the paths
-   and the CRS."
+   worker pool, the read of a cached layer, and the change between two
+   category maps. The caller gives the paths and the CRS."
   (:require [cg.dataset :as ds]
             [cg.feature :as f]
             [cg.geo :as geo]
             [cg.run :as run]
+            [cg.util :as util]
             [cg.macros :refer [table->]]))
 
 (run/load-module "src/cg/columns.cg")
@@ -79,3 +80,114 @@
                           (ds/rows (ds/load-gdal! path) :as-maps)))
       ensure-indexed
       (tag-crs crs)))
+
+(defn- union-of
+  "The union of the polygons of `gs`, or nil when there is none."
+  [gs]
+  (let [parts (vec (mapcat geo/polygons gs))]
+    (when (seq parts)
+      ;; The buffer of zero width of the parts is their union, and it takes
+      ;; a ring that touches itself, where a fold of overlays can throw.
+      (geo/buffer (f/multi-polygon parts) 0.0))))
+
+;; An overlay refuses a collection of a polygon and a line, which an earlier
+;; overlay can give where two shapes touch.
+(defn- areal
+  "The polygons of `g` as one geometry, or nil when it has none."
+  [g]
+  (let [parts (geo/polygons g)]
+    (cond
+      (empty? parts)       nil
+      (= 1 (count parts))  (first parts)
+      :else                (f/multi-polygon parts))))
+
+;; A polygon of a real map can touch or cross itself, and an overlay of it
+;; throws.
+(defn- overlay
+  "(op a b), else op of the valid forms of `a` and `b`."
+  [op a b]
+  (util/try-catch (fn [] (op a b))
+                  (fn [_] (op (geo/make-valid a) (geo/make-valid b)))))
+
+(defn- cover
+  "The union of the areas of `rows`, each made valid, or nil."
+  [rows]
+  (union-of (keep #(some-> (areal (:geometry %)) geo/make-valid) rows)))
+
+(defn- change-pieces
+  "{:before :after :g} of each piece of the row `a` of the second layer
+   where the value of `k` changes: its overlap with each row of `befores`
+   of another value, less the area where a row of `afters` keeps that
+   value, and its part that no row of `befores` covers, with the before
+   value nil. `befores` and `afters` are the rows of the two layers near
+   `a`."
+  [a befores afters k]
+  (when-let [ag (areal (:geometry a))]
+    (let [v        (get a k)
+          overlaps (keep (fn [b]
+                           (let [w (get b k)]
+                             (when-let [g (when (not= w v)
+                                            (some->> (areal (:geometry b)) (overlay geo/intersection ag) areal))]
+                               (let [stays (cover (filter #(= w (get % k)) afters))]
+                                 {:before w :after v :g (if stays (overlay geo/difference g stays) g)}))))
+                         befores)
+          all      (cover befores)]
+      (cons {:before nil :after v :g (if all (overlay geo/difference ag all) ag)}
+            overlaps))))
+
+(defn category-changes
+  "The change of the category column `k` from the polygon layer `before` to
+   the polygon layer `after`, in one planar CRS: one row
+   {:before :after :geometry} for each pair of values that differ, with the
+   union of the areas where the pair occurs. The polygons of a layer can
+   overlap: a value of `before` changes only where no row of `after` keeps
+   it. An area that only `after` covers has the before value nil.
+
+   Two maps rarely meet exactly at their edges, therefore `opts` can drop
+   the strips along them: :min-width keeps the part of each change that is
+   that wide or more (an opening: a buffer in by half the width, then
+   out), and :min-area keeps each polygon part of that area or more. The
+   rows are in the order of the text of before, then after."
+  [before after k opts]
+  (let [min-area (or (:min-area opts) 0.0)
+        half     (some-> (:min-width opts) (/ 2.0))
+        opened   (fn [g]
+                   (if half
+                     (let [in (geo/buffer g (- half) {:join-style :mitre})]
+                       (when-not (geo/empty? in) (geo/buffer in half {:join-style :mitre})))
+                     g))
+        befores  (ensure-indexed before)
+        afters   (ensure-indexed after)
+        near     (fn [layer g] (ds/rows (ds/select-intersects layer g) :as-maps))
+        pieces   (mapcat (fn [a]
+                           (change-pieces a (near befores (:geometry a)) (near afters (:geometry a)) k))
+                         (ds/rows afters :as-maps))
+        ;; One text key sorts and groups the pairs: compare throws on a
+        ;; number and a text, and a column can hold both.
+        pair-key (fn [p] (str (:before p) "\u0000" (:after p)))
+        groups   (partition-by pair-key (sort-by pair-key pieces))]
+    (ds/->dataset
+     (vec (keep (fn [group]
+                  (let [parts (filterv #(>= (geo/area %) min-area)
+                                       (geo/polygons (some-> (union-of (map :g group)) opened)))]
+                    (when (seq parts)
+                      {:before   (:before (first group))
+                       :after    (:after (first group))
+                       :geometry (union-of parts)})))
+                groups)))))
+
+(defn patch-categories
+  "The layer `base` with each row of `patch` laid over it: each patch row
+   in its area, then the part of each base row outside the patch. Each row
+   keeps its columns. A base row with no area left goes. The two layers
+   are in one CRS."
+  [base patch]
+  (let [patched (ds/rows patch :as-maps)
+        over    (cover patched)
+        kept    (keep (fn [row]
+                        (let [g0 (areal (:geometry row))
+                              g  (if (and g0 over) (areal (overlay geo/difference g0 over)) g0)]
+                          (when (and g (pos? (geo/area g)))
+                            (assoc row :geometry g))))
+                      (ds/rows base :as-maps))]
+    (ds/->dataset (into (vec patched) kept))))
