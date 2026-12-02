@@ -534,8 +534,8 @@
                    :line-offset (or (aget style "offset") 0)}})
 
 (defn- has-label?
-  "True when a feature has a non-empty `label` property. Such a line layer gets
-   distance labels."
+  "True when a feature has a non-empty `label` property. Such a layer gets
+   labels."
   [fc]
   (let [feats (aget fc "features")
         n (.-length feats)]
@@ -545,12 +545,13 @@
         (let [l (some-> (aget feats i) (aget "properties") (aget "label"))]
           (if (and l (not= l "")) true (recur (inc i))))))))
 
-;; A symbol layer that puts the `label` of each line feature at the center of
-;; its segment. MapLibre needs the glyphs of the style and a font that the
-;; fontstack serves (Noto Sans, from the basemap).
-(defn- label-layer [layer-id source-id]
+;; A symbol layer that puts the `label` of each feature at the center of a
+;; line (placement "line-center") or inside a polygon ("point"). MapLibre
+;; needs the glyphs of the style and a font that the fontstack serves (Noto
+;; Sans, from the basemap).
+(defn- label-layer [layer-id source-id placement]
   #js {:id layer-id :type "symbol" :source source-id
-       :layout #js {:symbol-placement "line-center"
+       :layout #js {:symbol-placement placement
                     :text-field #js ["get" "label"]
                     :text-font #js ["Noto Sans Regular"]
                     :text-size 11
@@ -634,13 +635,15 @@
       "fill"   (do (.addLayer m (fill-layer (id "cgdata-") source-id style)
                               (fill-insert-before m))
                    (add! (fill-outline-layer (id "cgcase-") source-id style))
-                   (add! (highlight-layer (id "cghi-") source-id)))
+                   (add! (highlight-layer (id "cghi-") source-id))
+                   (when (has-label? geojson)
+                     (.addLayer m (label-layer (id "cglabel-") source-id "point"))))
       "circle" (add! (circle-layer (id "cgdata-") source-id style))
       (do (add! (casing-layer (id "cgcase-") source-id style))
           (add! (line-highlight-layer (id "cghi-") source-id style))
           (add! (line-layer (id "cgdata-") source-id style))
           (when (has-label? geojson)
-            (.addLayer m (label-layer (id "cglabel-") source-id)))))))
+            (.addLayer m (label-layer (id "cglabel-") source-id "line-center")))))))
 
 (defn- upsert-layer! [m added l]
   (let [var-name  (aget l "var")
