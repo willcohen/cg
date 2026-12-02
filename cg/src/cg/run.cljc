@@ -32,6 +32,7 @@
             #?(:cljs [cg.geo :as geo])
             ;; Reached through js* (js-math), which clj-kondo does not see.
             #?(:cljs #_{:clj-kondo/ignore [:unused-namespace]} [cg.math :as math])
+            #?(:cljs #_{:clj-kondo/ignore [:unused-namespace]} [cg.grid :as grid])
             #?(:cljs ["squint-cljs" :as squint-compiler])
             [cg.macros :as macros]
             #?(:cljs [cg.io :as io])
@@ -1350,6 +1351,7 @@
 #?(:cljs (def ^:private js-io (js* "io")))
 #?(:cljs (def ^:private js-dataset (js* "dataset")))
 #?(:cljs (def ^:private js-math (js* "math")))
+#?(:cljs (def ^:private js-grid (js* "grid")))
 #?(:cljs (def ^:private js-string (js* "str")))
 #?(:cljs
    (defn- compile-with-macros
@@ -1435,6 +1437,7 @@
        "cg.macros" js-macros
        "cg.util" js-util
        "cg.math" js-math
+       "cg.grid" js-grid
        "clojure.string" js-string
        "cg.run" (run-js)
        (module-namespace ns-name))))
