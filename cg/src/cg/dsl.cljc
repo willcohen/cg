@@ -19,7 +19,7 @@
   {:clj-kondo/config '{:linters {:unused-namespace
                                  {:exclude [cg.model cg.io cg.feature cg.geo cg.run
                                             cg.dataset clojure.core.async.flow
-                                            cg.math cg.util cg.grid]}}}}
+                                            cg.math cg.util cg.grid cg.twkb]}}}}
   ;; Every require is :clj-only, because the JS runtime has no SCI.
   #?(:clj (:require [cg.model :as model]
                     [cg.macros :as macros]
@@ -32,6 +32,7 @@
                     [clojure.core.async.flow :as flow]
                     [cg.math :as cg-math]
                     [cg.grid :as cg-grid]
+                    [cg.twkb :as cg-twkb]
                     [cg.util :as cg-util])))
 
 #?(:clj (set! *warn-on-reflection* true))
@@ -60,6 +61,7 @@
       'cg.dataset (sci/copy-ns cg.dataset (sci/create-ns 'cg.dataset))
       'cg.math (sci/copy-ns cg.math (sci/create-ns 'cg.math))
       'cg.grid (sci/copy-ns cg.grid (sci/create-ns 'cg.grid))
+      'cg.twkb (sci/copy-ns cg.twkb (sci/create-ns 'cg.twkb))
       'cg.util (sci/copy-ns cg.util (sci/create-ns 'cg.util))}))
 
 #?(:clj
