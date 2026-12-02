@@ -86,6 +86,7 @@
                                  (ds/add-spatial-index (ds/->dataset [lot-row]))
                                  (when buildings
                                    (ds/add-spatial-index (ds/->dataset buildings)))
+                                 nil
                                  opts))))
               analyzed  (fn [row buildings opts]
                           (let [m (:metrics (analyzed-row row buildings opts))]

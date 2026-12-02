@@ -8,7 +8,7 @@
   "A rung argument that is not a literal evaluates where the threading
    macro is, on both runtimes: a def, a let local, a call, and a param of the
    table op whose body is the model. The zoning chain passes its layers
-   this way, (cg.parcel/analyze-parcel parcels buildings opts). A
+   this way, (cg.parcel/analyze-parcel parcels buildings streets opts). A
    literal map is a map value on both runtimes, as
    (determine-effective-boundary {}) needs."
   #?(:clj (:require [clojure.test :refer [deftest is]]

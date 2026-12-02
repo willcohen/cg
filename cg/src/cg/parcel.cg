@@ -11,7 +11,8 @@
             [cg.dataset :as ds]
             [cg.math :as math]
             [cg.run :as run]
-            [cg.util :as util]))
+            [cg.util :as util]
+            [clojure.string :as str]))
 
 ;; Limits of the lot classifier: it finds no cul-de-sac, and rectangular? is its
 ;; only shape test. A corner curve that is only partly street gives :mid-block,
@@ -511,8 +512,11 @@
 ;;   :construct-imaginary-rear?        build an imaginary rear for a
 ;;                                     pointed lot
 ;;   :primary-front-selector           :most-building-frontage, :widest-right-of-way,
-;;                                     or a fn of the fronts, the parcel and
-;;                                     the main building that gives an edge
+;;                                     :address-street (see
+;;                                     address-street-front), or a fn of the
+;;                                     primary-candidates of the fronts, the
+;;                                     parcel and the main building that
+;;                                     gives an edge
 ;;   :treat-curved-street-as-tangent?  a junction angle uses the tangent of
 ;;                                     a curved edge
 ;;   :split-edge-at-abutting-changes?  split an edge where its neighbor
@@ -541,7 +545,7 @@
 ;;   :pointed-rear-step, :pointed-rear-max
 ;;                                     the step and the depth of the imaginary
 ;;                                     rear probe of a pointed lot
-;; Five keys are optional:
+;; Six keys are optional:
 ;;   :min-share-on-lot                 a building that is not the main
 ;;                                     building counts toward the coverage
 ;;                                     and the accessory area only when this
@@ -557,6 +561,9 @@
 ;;                                     it, :wall-merge-angle-deg and
 ;;                                     :parallel-wall-tolerance-deg are
 ;;                                     required
+;;   :street-name-max-distance         required with a streets dataset: a
+;;                                     street edge takes the name of a street
+;;                                     line this near, see nearest-street-name
 ;;   :coverage-exempt-structure        without the key, each building counts
 ;;                                     toward the building coverage. With a
 ;;                                     map, a small, detached, one-story
@@ -588,9 +595,12 @@
 ;;   :gross-area-col        the building gross area
 ;;   :units-col             the existing dwelling units
 ;;   :commercial-units-col  the existing commercial units
+;;   :address-street-col    the street of the address, for the selector
+;;                          :address-street
 ;; cg.zoning reads :gross-area-col and :units-col. analyze-parcel reads
 ;; :units-col and :commercial-units-col, and only when the thresholds have
-;; :coverage-exempt-structure.
+;; :coverage-exempt-structure. analyze-parcel reads :address-street-col
+;; only with a streets dataset.
 
 (defn schema-value
   "The value of `k` in `schema`. It throws when `schema` has no `k`: this
@@ -1260,6 +1270,22 @@
                         [(- (proj-width e)) (- (or (:right-of-way-width e) 0)) x y]))
                     fronts))))
 
+(defn- address-street-front
+  "Give the front of `fronts` on the street of the address. The
+   :address-match of each front
+   comes from street-name-match: an :exact match comes before a :base
+   match. With no match, or with more than one, the front that
+   `main-building` faces most widely, or with no building the widest
+   right-of-way."
+  [fronts main-building]
+  (let [exact (filterv #(= :exact (:address-match %)) fronts)
+        base  (filterv #(= :base (:address-match %)) fronts)
+        pool  (cond (seq exact) exact (seq base) base :else fronts)]
+    (cond
+      (= 1 (count pool)) (first pool)
+      main-building      (primary-by-building-width pool main-building)
+      :else              (widest-front pool))))
+
 (defn ^:op assign-edge-types
   {:row-reads #{}
    :row-writes #{}
@@ -1280,6 +1306,8 @@
                               (selector candidates parcel main-building)
                               (and (= selector :most-building-frontage) main-building)
                               (primary-by-building-width candidates main-building)
+                              (= selector :address-street)
+                              (address-street-front candidates main-building)
                               :else
                               (widest-front candidates))))
         centroid (first (geo/coordinates (geo/centroid parcel)))
@@ -1699,6 +1727,55 @@
                                       groups))
                        [primary])))))
 
+(defn- street-name-match
+  "How the street name `a` matches the street name `b`: :exact, :base when
+   the two match with no last word (the suffix, for example ST or AVE), or
+   nil. The case and the spaces do not count."
+  [a b]
+  (let [words (fn [s] (when (string? s)
+                        (filterv #(not (str/blank? %)) (str/split (str/upper-case s) #"\s+"))))
+        wa (words a)
+        wb (words b)
+        text (fn [ws] (str/join " " ws))]
+    (cond
+      (or (empty? wa) (empty? wb)) nil
+      (= (text wa) (text wb)) :exact
+      (and (> (count wa) 1) (> (count wb) 1)
+           (= (text (butlast wa)) (text (butlast wb)))) :base
+      :else nil)))
+
+(defn nearest-street-name
+  "The :street-name of the row of `streets` nearest to the edge `edge`: the
+   line at the smallest average distance from the points of the edge, when
+   that distance is `max-d` or less. A street that crosses at the end of
+   the edge is near that end only, and its average distance is large. A
+   tie goes to the smaller name."
+  [edge streets max-d]
+  (let [coords (geo/coordinates edge)
+        ;; The coordinates of a multi-part line join its parts with a false
+        ;; segment, therefore each part is measured on its own.
+        dist   (fn [g] (reduce min (map #(wall-average-distance coords (geo/coordinates (geo/geometry-n g %)))
+                                        (range (geo/num-geometries g)))))
+        scored (keep (fn [s]
+                       (let [d (dist (:geometry s))]
+                         (when (<= d max-d) [d (str (:street-name s))])))
+                     (ds/rows (ds/select-intersects streets (geo/buffer edge max-d)) :as-maps))]
+    (when (seq scored)
+      (second (first (sort scored))))))
+
+(defn- with-street-names
+  "`edges` with the :street-name of each street edge, from the nearest line
+   of `streets` (see nearest-street-name), and its :address-match to the
+   street name `address` (see street-name-match)."
+  [edges streets address thresholds]
+  (mapv (fn [e]
+          (if (= :street (:abutting e))
+            (let [n (nearest-street-name (:edge e) streets
+                                         (threshold thresholds :street-name-max-distance))]
+              (assoc e :street-name n :address-match (street-name-match address n)))
+            e))
+        edges))
+
 (defn ^:op analyze-parcel-edges
   {:row-reads #{:geometry :parcel-edges :edge-method}
    :row-writes #{:parcel-id :geometry :edges :edge-method :street-edge-count :lot-edge-count :lot-type
@@ -1745,6 +1822,15 @@
                                                       :right-of-way-width-resolution)))
                                    e))
                                classified-edges)
+
+        ;; analyze-parcel gives the streets. The address selects the primary
+        ;; front in address-street-front.
+        streets-ds (:streets-ds opts)
+        classified-edges (if streets-ds
+                           (with-street-names classified-edges streets-ds
+                             (get parcel-row (get (:schema opts) :address-street-col))
+                             thresholds)
+                           classified-edges)
 
         street-edges (filter #(= :street (:abutting %)) classified-edges)
         lot-edges (filter #(= :lot (:abutting %)) classified-edges)
@@ -1916,6 +2002,7 @@
   [^:row ^{:type :map} parcel-row
    ^{:type :dataset} parcels-ds
    ^{:type :dataset} buildings-ds
+   ^{:type :dataset} streets-ds
    ^{:type :map} opts]
   (let [geom (:geometry parcel-row)
 
@@ -1929,8 +2016,11 @@
                            (score-buildings geom parcel-buildings))
         main-building (largest-building scored-buildings)
 
+        ;; streets-ds is the street lines with a :street-name, or nil: see
+        ;; address-street-front.
         edge-analysis (analyze-parcel-edges parcel-row parcels-ds
-                                            (assoc opts :main-building main-building))
+                                            (assoc opts :main-building main-building
+                                                   :streets-ds streets-ds))
         typed-edges (:edges edge-analysis)
 
         edges-with-setbacks (edge-setbacks typed-edges (:geometry main-building)

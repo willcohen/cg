@@ -235,6 +235,19 @@
     (is (= 50.0 (:impervious-area out)))
     (is (not (contains? out :impervious-sf)))))
 
+;; Street A has a part 50 ft on each side of the edge. Its joined
+;; coordinates add a segment across the end of the edge, 5 ft away on
+;; average, which beat street B at 8 ft.
+(deftest a-street-of-two-parts-is-measured-by-part
+  (is (= "B"
+         (ev "(let [streets (ds/add-spatial-index
+                             (ds/->dataset
+                              [{:street-name \"A\"
+                                :geometry (f/multi-linestring [(f/linestring [[0 50] [10 50]])
+                                                               (f/linestring [[10 -50] [0 -50]])])}
+                               {:street-name \"B\" :geometry (f/linestring [[0 8] [10 8]])}]))]
+               (parcel/nearest-street-name (f/linestring [[0 0] [10 0]]) streets 60.0))"))))
+
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))
              (.then (fn [_] (run/load-module "src/cg/parcel.cg")))

@@ -68,7 +68,7 @@
                                         (parcel/analyze-parcel
                                          (transient lot-row)
                                          (ds/add-spatial-index (ds/->dataset rows))
-                                         nil
+                                         nil nil
                                          {:schema {:parcel-id-keys [:id]} :thresholds base}))]
                            [(:lot-frontage r) (:street-frontage (:metrics r))]))]
           "))

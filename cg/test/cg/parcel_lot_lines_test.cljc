@@ -23,19 +23,29 @@
 #?(:clj (use-fixtures :once (fn [t] (run/load-module parcel) (t))))
 
 (def ^:private base-thresholds
-  "{:min-front-street-width 20.0 :corner-max-angle-deg 135.0
-    :pointed-lot-max-angle-deg 80.0 :pointed-lot-min-rear-length 10.0
-    :construct-imaginary-rear? true :primary-front-selector :widest-right-of-way
-    :min-frontage-length 10.0 :vertex-tolerance 1.0e-3
-    :pointed-rear-step 0.5 :pointed-rear-max 500 :fallback-rear false}")
+  "{:units {:length \"ft\" :area \"sf\" :large-area \"acres\" :area-per-large-area 43560.0}
+    :min-front-street-width 20.0 :corner-max-angle-deg 135.0
+    :rear-angle-tolerance-deg 45.0 :pointed-lot-max-angle-deg 80.0
+    :pointed-lot-min-rear-length 10.0 :construct-imaginary-rear? true
+    :primary-front-selector :widest-right-of-way :treat-curved-street-as-tangent? true
+    :split-edge-at-abutting-changes? true :abutting-split-min-segment-length 2.0
+    :min-frontage-length 10.0 :same-street-angle-deg 25.0 :same-street-offset 15.0
+    :same-street-gap 25.0 :corner-gap 40.0 :through-parallel-tol-deg 25.0
+    :vertex-tolerance 1.0e-3 :right-of-way-width-step 5 :right-of-way-width-max 500
+    :right-of-way-width-resolution 0.1 :slice-vertex-snap 0.1 :slice-dedup 1.0e-3
+    :split-min-coarse 6.0 :pointed-rear-step 0.5 :pointed-rear-max 500
+    :fallback-rear false}")
 
 (def ^:private scene
   (str "(require '[cg.parcel :as parcel] '[cg.feature :as f] '[cg.geo :as geo]
-                 '[cg.math :as math])
+                 '[cg.math :as math] '[cg.dataset :as ds])
         (let [base     " base-thresholds "
               edge     (fn [coords abutting width]
                          {:edge (f/linestring coords) :abutting abutting
-                          :right-of-way-width width})]
+                          :right-of-way-width width})
+              rect     (fn [x y w d]
+                         (f/polygon [[x y] [(+ x w) y] [(+ x w) (+ y d)] [x (+ y d)] [x y]]))
+              indexed  (fn [rows] (ds/add-spatial-index (ds/->dataset rows)))]
           "))
 
 (defn- ev [expr]
@@ -89,6 +99,29 @@
       "8 to 14 ft: the average is 11 ft, and 8 ft is 3/4 of 10.667 ft")
   (is (= [60.0 15.0 8.0 15.0] (ev (str "(" wall-setbacks " 91)")))
       "8 to 9 ft is 2.9 degrees from parallel, under the tolerance of 5"))
+
+;; A corner lot at the origin, 50 by 100, with a street at the bottom (the
+;; center line at y -30) and a street at the left (x -15). The building
+;; faces the bottom street most widely, and the address is on the left
+;; street. Parcels are at the right, at the rear, and across each street.
+(deftest the-primary-front-is-on-the-street-of-the-address
+  (is (= ["Oak Ave" 100.0]
+         (ev "(let [lot-row {:geometry (rect 0 0 50 100) :id \"lot-1\" :street \"OAK AVE\"}
+                    others  [(rect 50 0 50 100) (rect 0 100 50 100)
+                             (rect -100 -160 300 100) (rect -130 0 100 100)]
+                    r (persistent!
+                       (parcel/analyze-parcel
+                        (transient lot-row)
+                        (indexed (into [lot-row] (map-indexed (fn [i g] {:geometry g :id (str \"n-\" i)})
+                                                              others)))
+                        (indexed [{:geometry (rect 10 10 30 15)}])
+                        (indexed [{:geometry (f/linestring [[-100 -30] [200 -30]]) :street-name \"MAIN ST\"}
+                                  {:geometry (f/linestring [[-15 -100] [-15 200]]) :street-name \"Oak Ave\"}])
+                        {:schema {:parcel-id-keys [:id] :address-street-col :street}
+                         :thresholds (assoc base :primary-front-selector :address-street
+                                            :street-name-max-distance 100.0)}))
+                    pf (first (filter #(= :primary-front (:edge-type %)) (:edges r)))]
+                [(:street-name pf) (geo/length (:edge pf))])"))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))
