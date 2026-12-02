@@ -72,6 +72,7 @@
        "test/cg/parcel_js_test.cljc"
        "test/cg/parcel_coverage_test.cljc"
        "test/cg/parcel_lot_frontage_test.cljc"
+       "test/cg/parcel_yard_zone_test.cljc"
        "test/cg/layer_crs_test.cljc"
        "test/cg/zoning_load_test.cljc"
        "test/cg/zoning_rules_test.cljc"

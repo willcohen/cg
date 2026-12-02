@@ -1431,6 +1431,96 @@
           parcel-geom
           edges-with-setbacks))
 
+(defn- vec-add [[ax ay] [bx by]] [(+ ax bx) (+ ay by)])
+(defn- vec-sub [[ax ay] [bx by]] [(- ax bx) (- ay by)])
+(defn- vec-scale [[x y] k] [(* x k) (* y k)])
+(defn- vec-cross [[ax ay] [bx by]] (- (* ax by) (* ay bx)))
+(defn- vec-dot [[ax ay] [bx by]] (+ (* ax bx) (* ay by)))
+
+(defn- vertex-key
+  "A key of the point [x y], to 0.01 of the unit. The edges of one lot share
+   their end points."
+  [[x y]]
+  (str (math/round (* 100.0 x)) " " (math/round (* 100.0 y))))
+
+(defn- yard-line
+  "{:edge :depth :a :b :u :n} of the yard along `edge` on `lot`: the ends
+   of the edge, its unit direction, and the unit normal into the lot. nil
+   when the edge has no length."
+  [lot {:keys [edge depth]}]
+  (let [cs  (geo/coordinates edge)
+        a   [(first (first cs)) (second (first cs))]
+        b   [(first (last cs)) (second (last cs))]
+        d   (vec-sub b a)
+        len (math/hypot (first d) (second d))]
+    (when (pos? len)
+      (let [u      (vec-scale d (/ 1.0 len))
+            left   [(- (second u)) (first u)]
+            mid    (vec-scale (vec-add a b) 0.5)
+            in?    (fn [side] (let [[x y] (vec-add mid (vec-scale side (min 0.5 (* 0.25 len))))]
+                                (geo/contains? lot (f/point x y))))
+            right  (vec-scale left -1.0)
+            ;; The lot is on both sides of the imaginary rear of a pointed
+            ;; lot. Its yard is toward the front, where the centroid is.
+            toward (fn [] (let [[cx cy] (first (geo/coordinates (geo/centroid lot)))]
+                            (if (pos? (vec-dot left (vec-sub [cx cy] mid))) left right)))]
+        {:edge edge :depth depth :a a :b b :u u
+         :n    (cond
+                 (and (in? left) (in? right)) (toward)
+                 (in? left)                   left
+                 :else                        right)}))))
+
+(defn- miter-point
+  "The end of the inner line of the yard `y` at its end point `v`: where it
+   meets the inner line of `other`, the yard of the next edge. It ends
+   square at `v` when there is no next yard, when the two lines are
+   parallel, or when the point is farther than 4 times the deeper yard."
+  [y other v]
+  (let [start (vec-add v (vec-scale (:n y) (:depth y)))]
+    (if (nil? other)
+      start
+      (let [w     (vec-sub (vec-add v (vec-scale (:n other) (:depth other))) start)
+            denom (vec-cross (:u y) (:u other))
+            lam   (when (> (math/abs denom) 1.0e-6) (/ (vec-cross w (:u other)) denom))]
+        (if (and lam (<= (math/abs lam) (* 4.0 (max (:depth y) (:depth other)))))
+          (vec-add start (vec-scale (:u y) lam))
+          start)))))
+
+(defn yard-zone
+  "`lot` minus the yard along each edge of `strips`, [{:edge :depth}]. A
+   yard is measured square to its lot line. It ends where its inner line
+   meets the inner line of the next yard, therefore two yards meet at a
+   corner with no arc, also where the corner points into the lot. A buffer
+   with round ends draws an arc there. A cut that throws runs again on the
+   valid forms (geo/polygonal-difference). nil when a depth is missing or a
+   yard cannot be cut out."
+  [lot strips]
+  (when (and lot (every? #(number? (:depth %)) strips))
+    (let [yards (vec (keep #(when (and (:edge %) (not (neg? (:depth %)))) (yard-line lot %))
+                           strips))
+          index (reduce (fn [m y]
+                          (-> m
+                              (update (vertex-key (:a y)) conj y)
+                              (update (vertex-key (:b y)) conj y)))
+                        {} yards)
+          neighbor (fn [y v] (first (remove #(identical? % y) (get index (vertex-key v)))))]
+      (reduce (fn [g y]
+                (if (pos? (:depth y))
+                  (let [pa    (miter-point y (neighbor y (:a y)) (:a y))
+                        pb    (miter-point y (neighbor y (:b y)) (:b y))
+                        ;; On an edge shorter than its two miters, the ends
+                        ;; cross and the four points make a bow tie, which
+                        ;; is not a polygon. The round buffer stands in.
+                        strip (if (pos? (vec-dot (vec-sub pb pa) (:u y)))
+                                (f/polygon [(:a y) (:b y) pb pa (:a y)])
+                                (geo/buffer (:edge y) (:depth y)))
+                        cut   (fn [s] (geo/polygonal-difference g s))]
+                    ;; A zone with a yard not cut out is too large, and no
+                    ;; caller can see it: no zone is the honest answer.
+                    (or (cut strip) (cut (geo/buffer (:edge y) (:depth y))) (reduced nil)))
+                  g))
+              lot yards))))
+
 (defn ^:op compute-metrics
   {:row-reads #{}
    :row-writes #{}
