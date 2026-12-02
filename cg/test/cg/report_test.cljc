@@ -84,6 +84,39 @@
     (is (= 4 (:total t)) "the residential rows of an R1 zone")
     (is (= [2 2] (mapv :n (:cells t))))))
 
+(deftest summarize-where-takes-a-list-and-bounds
+  (let [t (ds/summarize rows {:value :units
+                              :where [{:col :zone :in ["R1-A" "R2-A"]}
+                                      {:col :units :gt 0 :lte 3}]
+                              :buckets [{:label "1" :eq 1} {:label "2-3" :gt 1 :lt 4}]})]
+    (is (= 4 (:total t)) "the rows of R1-A or R2-A with 1 to 3 units")
+    (is (= [2 2] (mapv :n (:cells t))))))
+
+(deftest median-of-numbers
+  (is (= 3.0 (ds/median [5.0 1.0 3.0])))
+  (is (= 2.5 (ds/median [4.0 1.0 2.0 3.0])))
+  (is (nil? (ds/median []))))
+
+(def ^:private stats-spec
+  {:value :units
+   :scope :d :scopes [:rs-2 :rs-3]
+   :where [{:col :d :present true}]
+   :buckets [{:label "none" :eq 0} {:label "some" :gt 0}]
+   :stats {:of {:gt 0} :fns [:median :mean :max]}})
+
+(deftest summarize-stats-cover-the-values-of-each-tally
+  (let [[all rd2 rd3] (ds/summarize rows stats-spec)]
+    (is (= {:n 4 :median 1.5 :mean 1.75 :max 3} (:stats rd2)))
+    (is (= 3 (:n (:stats rd3))) "the row of 0 units is not over 0")
+    (is (= 5 (:median (:stats rd3))))
+    (is (= [7 2 9] [(:n (:stats all)) (:median (:stats all)) (:max (:stats all))]))))
+
+(deftest report-table-shows-the-stats
+  (let [t (ds/report-table (ds/summarize rows stats-spec) {:title "units"})]
+    (is (= ["scope" "total" "none" "some" "n" "median" "mean" "max"] (:columns t)))
+    (is (= ["ALL" "8" "1 (13%)" "7 (88%)" "7" "2" "3.29" "9"] (first (:rows t))))
+    (is (= ["rs-2" "4" "0 (0%)" "4 (100%)" "4" "1.5" "1.75" "3"] (second (:rows t))))))
+
 (deftest block-presence-counts-the-blocks
   (let [spec {:group :block :class :d :classes [:rs-2 :rs-3]
               :value :units :as-int true

@@ -1979,7 +1979,8 @@
 ;; graph stores data, never functions.
 ;;
 ;; Spec grammar:
-;;   numeric fragment  {:eq n} | {:gte n} | {:lte n} | {:range [lo hi]}
+;;   numeric fragment  {:eq n} | {:gt n} | {:gte n} | {:lt n} | {:lte n}
+;;                     | {:range [lo hi]}, or more than one (ANDed)
 ;;   bucket            {:label "4-6" :range [4 6]}          (tests the value)
 ;;   presence row      {:label l :all <frag>}               (every value)
 ;;                     | {:label l :any <frag>}             (some value)
@@ -1988,19 +1989,31 @@
 ;;                     | {:col k :positive-number true}
 ;;                     | {:col k :prefix "1F"}              (string prefix)
 ;;                     | {:col k :eq v}
+;;                     | {:col k :in [v ...]}               (one of the values)
+;;                     | {:col k :gt n ...}                 (bounds, as above)
 ;;   where clause      [<condition> ...]                    (ANDed)
+;;   stats             {:of <frag> :fns [:median :mean :min :max]}
+
+(def ^:private bound-keys [:gt :gte :lt :lte :range])
 
 (defn- num-frag->pred
-  "Numeric fragment -> predicate over a scalar."
+  "Numeric fragment -> predicate over a scalar: each of :eq :gt :gte :lt
+   :lte :range that the fragment holds. A bound fails on a value that is
+   not a number."
   [frag]
-  (cond
-    (some? (:eq frag))    (fn [n] (= n (:eq frag)))
-    (some? (:gte frag))   (fn [n] (>= n (:gte frag)))
-    (some? (:lte frag))   (fn [n] (<= n (:lte frag)))
-    (some? (:range frag)) (let [[lo hi] (:range frag)]
-                            (fn [n] (and (>= n lo) (<= n hi))))
-    :else (throw (ex-info "bucket spec needs one of :eq / :gte / :lte / :range"
-                          {:spec frag}))))
+  (let [bound (fn [f] (fn [n] (and (number? n) (f n))))
+        tests (cond-> []
+                (some? (:eq frag))    (conj (fn [n] (= n (:eq frag))))
+                (some? (:gt frag))    (conj (bound (fn [n] (> n (:gt frag)))))
+                (some? (:gte frag))   (conj (bound (fn [n] (>= n (:gte frag)))))
+                (some? (:lt frag))    (conj (bound (fn [n] (< n (:lt frag)))))
+                (some? (:lte frag))   (conj (bound (fn [n] (<= n (:lte frag)))))
+                (some? (:range frag)) (conj (let [[lo hi] (:range frag)]
+                                              (bound (fn [n] (and (>= n lo) (<= n hi)))))))]
+    (when (empty? tests)
+      (throw (ex-info "bucket spec needs one of :eq / :gt / :gte / :lt / :lte / :range"
+                      {:spec frag})))
+    (fn [n] (every? (fn [t] (t n)) tests))))
 
 (defn- presence-spec->pred
   "Presence-row spec -> predicate over a list of values."
@@ -2032,7 +2045,11 @@
                                           #?(:clj  (cstr/starts-with? v (:prefix c))
                                              :cljs (.startsWith v (:prefix c))))))
       (some? (:eq c))      (fn [r] (= (get r col) (:eq c)))
-      :else (throw (ex-info "where condition needs :present / :positive-number / :prefix / :eq"
+      (some? (:in c))      (let [vs (vec (:in c))]
+                             (fn [r] (let [v (get r col)] (boolean (some (fn [x] (= x v)) vs)))))
+      (some (fn [k] (some? (get c k))) bound-keys)
+      (let [p (num-frag->pred c)] (fn [r] (p (get r col))))
+      :else (throw (ex-info "where condition needs :present / :positive-number / :prefix / :eq / :in or a bound"
                             {:spec c})))))
 
 (defn- where->pred
@@ -2040,35 +2057,56 @@
   (let [ps (mapv where-cond->pred conds)]
     (fn [r] (every? (fn [p] (p r)) ps))))
 
+(defn median
+  "The median of the numbers `xs`, or nil when there is none."
+  [xs]
+  (reduce xs :median))
+
+(def ^:private stat-keys [:median :mean :min :max])
+
+(defn- value-stats
+  "{:n <count> <stat> <value> ...} over the numbers of `values` that pass the
+   number fragment :of of `stats` (each number without :of), for each stat
+   of :fns (see reduce). A stat is nil when no number passes."
+  [values stats]
+  (let [p  (if-let [of (:of stats)] (num-frag->pred of) number?)
+        xs (vec (clojure.core/filter (fn [x] (and (number? x) (p x))) values))]
+    (into {:n (count xs)} (map (fn [f] [f (reduce xs f)])) (:fns stats))))
+
 (defn category-tally
   "Sums `weight-fn` (nil counts rows) over `rows*` into each [label pred] of
    `cats`, where pred tests (value-fn row). Returns {:total w :cells [{:label l
-   :n w :pct p} ...]}, with :pct nil at a zero total."
-  [rows* value-fn weight-fn cats]
-  (let [wf  (or weight-fn (fn [_] 1))
-        tot (clojure.core/reduce + 0 (map wf rows*))]
-    {:total tot
-     :cells (mapv (fn [[label pred]]
-                    (let [n (clojure.core/reduce
-                             + 0 (map wf (clojure.core/filter
-                                          (fn [r] (pred (value-fn r))) rows*)))]
-                      {:label label
-                       :n n
-                       :pct (when (pos? tot)
-                              #?(:clj  (* 100.0 (/ (double n) tot))
-                                 :cljs (* 100.0 (/ n tot))))}))
-                  cats)}))
+   :n w :pct p} ...]}, with :pct nil at a zero total. With `stats` (see
+   summarize), the tally also has the :stats of the values."
+  ([rows* value-fn weight-fn cats] (category-tally rows* value-fn weight-fn cats nil))
+  ([rows* value-fn weight-fn cats stats]
+   (let [wf  (or weight-fn (fn [_] 1))
+         tot (clojure.core/reduce + 0 (map wf rows*))]
+     (cond-> {:total tot
+              :cells (mapv (fn [[label pred]]
+                             (let [n (clojure.core/reduce
+                                      + 0 (map wf (clojure.core/filter
+                                                   (fn [r] (pred (value-fn r))) rows*)))]
+                               {:label label
+                                :n n
+                                :pct (when (pos? tot)
+                                       #?(:clj  (* 100.0 (/ (double n) tot))
+                                          :cljs (* 100.0 (/ n tot))))}))
+                           cats)}
+       stats (assoc :stats (value-stats (map value-fn rows*) stats))))))
 
 (defn scoped-category-tallies
   "Returns a vector of `category-tally` maps, one for all rows and one per
    scope value, each with {:scope <:all|value> :label}."
-  [rows* scope-fn scopes scope-label value-fn weight-fn cats]
-  (into [(assoc (category-tally rows* value-fn weight-fn cats) :scope :all :label "ALL")]
-        (mapv (fn [v]
-                (assoc (category-tally (clojure.core/filter (fn [r] (= v (scope-fn r))) rows*)
-                                       value-fn weight-fn cats)
-                       :scope v :label (scope-label v)))
-              scopes)))
+  ([rows* scope-fn scopes scope-label value-fn weight-fn cats]
+   (scoped-category-tallies rows* scope-fn scopes scope-label value-fn weight-fn cats nil))
+  ([rows* scope-fn scopes scope-label value-fn weight-fn cats stats]
+   (into [(assoc (category-tally rows* value-fn weight-fn cats stats) :scope :all :label "ALL")]
+         (mapv (fn [v]
+                 (assoc (category-tally (clojure.core/filter (fn [r] (= v (scope-fn r))) rows*)
+                                        value-fn weight-fn cats stats)
+                        :scope v :label (scope-label v)))
+               scopes))))
 
 (defn modal-group-summaries
   "Groups `rows*` by `group-fn`, without nil keys, into {:class <modal
@@ -2171,7 +2209,14 @@
       :scope   :rs-district        ; optional: ALL row + one row per scope
       :scopes  [:rs-2 :rs-3]       ;   scope column values, in display order
       :where   [{:col :rs-district :present true} ...]  ; ANDed row filter
-      :buckets [{:label \"1\" :eq 1} {:label \"4-6\" :range [4 6]} ...]}
+      :buckets [{:label \"1\" :eq 1} {:label \"4-6\" :range [4 6]} ...]
+      :stats   {:of {:gt 0} :fns [:median :mean]}}       ; optional
+
+   A bucket or a :where condition can hold the bounds :gt :gte :lt :lte
+   and :range, together. A :where condition can hold :in, a list of
+   values. :stats gives each tally {:n <count> :median <value> ...} over
+   the values that pass :of, for each of :median, :mean, :min and :max in
+   :fns.
 
    With :scope, returns the scoped-category-tallies vector (each entry
    {:scope :label :total :cells}); without, a single category-tally map."
@@ -2183,8 +2228,8 @@
         cats   (mapv (fn [b] [(:label b) (num-frag->pred b)]) (:buckets spec))]
     (if-let [scope (:scope spec)]
       (scoped-category-tallies rows* (fn [r] (get r scope)) (:scopes spec)
-                               (fn [v] (name v)) vf wf cats)
-      (category-tally rows* vf wf cats))))
+                               (fn [v] (name v)) vf wf cats (:stats spec))
+      (category-tally rows* vf wf cats (:stats spec)))))
 
 (defn block-presence
   "Presence/clustering summary over groups (blocks), driven by a spec:
@@ -2237,16 +2282,31 @@
     (str " (" #?(:clj (Math/round (double pct)) :cljs (js/Math.round pct)) "%)")
     ""))
 
+(defn- fmt-stat
+  "A stat to 2 decimals, with no decimals when it is a whole number: the
+   JVM prints a double with \".0\", and JS does not."
+  [x]
+  (if (nil? x)
+    "-"
+    (let [r (/ #?(:clj (Math/round (* 100.0 (double x))) :cljs (js/Math.round (* 100.0 x))) 100.0)]
+      (if (== r (Math/floor r)) (str #?(:clj (long r) :cljs r)) (str r)))))
+
 (defn- summarize-table
-  "Scoped/unscoped summarize output -> {:columns :rows}."
+  "Scoped/unscoped summarize output -> {:columns :rows}. A result with
+   :stats gets a column \"n\" and one column for each stat."
   [result]
   (let [tallies (if (map? result) [result] result)
-        buckets (mapv :label (:cells (first tallies)))]
-    {:columns (into ["scope" "total"] buckets)
+        buckets (mapv :label (:cells (first tallies)))
+        st      (:stats (first tallies))
+        stats   (filterv (fn [k] (contains? st k)) stat-keys)]
+    {:columns (cond-> (into ["scope" "total"] buckets)
+                st (into (cons "n" (map name stats))))
      :rows (mapv (fn [t]
-                   (into [(str (or (:label t) "ALL")) (str (:total t))]
-                         (mapv (fn [c] (str (:n c) (fmt-report-pct (:pct c))))
-                               (:cells t))))
+                   (cond-> (into [(str (or (:label t) "ALL")) (str (:total t))]
+                                 (mapv (fn [c] (str (:n c) (fmt-report-pct (:pct c))))
+                                       (:cells t)))
+                     st (into (cons (str (:n (:stats t)))
+                                    (map (fn [k] (fmt-stat (get (:stats t) k))) stats)))))
                  tallies)}))
 
 (defn- presence-table
