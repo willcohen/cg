@@ -1237,26 +1237,28 @@
 
 (defn validate-flow-config
   "Check the flow config of `model`: each connection names a defined proc,
-  and each source node has data. Gives nil, or throws ex-info."
-  [model bindings]
-  (let [{:keys [config sources]} (model->flow model bindings)
-        {:keys [procs conns]} config]
-    (doseq [[[from-pid _] [to-pid _]] conns]
-      (when-not (get procs from-pid)
-        (throw (ex-info (str "Connection references undefined process: " from-pid)
-                        {:from from-pid :procs (keys procs)})))
-      (when-not (get procs to-pid)
-        (throw (ex-info (str "Connection references undefined process: " to-pid)
-                        {:to to-pid :procs (keys procs)}))))
+  and each source node has data. `flow-def` is the model->flow of `model`,
+  built here when it is not given. Gives nil, or throws ex-info."
+  ([model bindings] (validate-flow-config model bindings (model->flow model bindings)))
+  ([model bindings flow-def]
+   (let [{:keys [config sources]} flow-def
+         {:keys [procs conns]} config]
+     (doseq [[[from-pid _] [to-pid _]] conns]
+       (when-not (get procs from-pid)
+         (throw (ex-info (str "Connection references undefined process: " from-pid)
+                         {:from from-pid :procs (keys procs)})))
+       (when-not (get procs to-pid)
+         (throw (ex-info (str "Connection references undefined process: " to-pid)
+                         {:to to-pid :procs (keys procs)}))))
 
-    (doseq [node (:nodes model)]
-      (when (= :source (:type node))
-        (when-not (get sources (:id node))
-          (throw (ex-info (str "Source node missing data binding: " (:id node))
-                          {:source (:id node)
-                           :available-bindings (keys bindings)})))))
+     (doseq [node (:nodes model)]
+       (when (= :source (:type node))
+         (when-not (get sources (:id node))
+           (throw (ex-info (str "Source node missing data binding: " (:id node))
+                           {:source (:id node)
+                            :available-bindings (keys bindings)})))))
 
-    nil))
+     nil)))
 
 (defn run-model
   "Run `flow-model` with `bindings` (source :data-ref -> data) and give the sink
@@ -1288,21 +1290,21 @@
 
     (when-not (model/model? flow-model)
       (throw (ex-info "Invalid model" {:model flow-model})))
-    (validate-flow-config flow-model bindings)
-
     ;; See create-flow: the compute executor must exist before model->flow.
     #?(:clj (ensure-cg-workers!))
-    (cg-flow/run-flow
-     (model->flow flow-model bindings opts)
-     (assoc (select-keys opts [:timeout-ms])
-            :name (:name flow-model)
-            :pids (mapv #(wire-pid flow-model (:id %))
-                        (filter #(= :operation (:type %)) (:nodes flow-model)))
-            :triggers (source-proc-ids flow-model)
-            :complete-data (fn [results]
-                             (merge (row-errors results)
-                                    #?(:clj (when (some? results)
-                                              {:results-preview (results-preview results)}))))))))
+    (let [flow-def (model->flow flow-model bindings opts)]
+      (validate-flow-config flow-model bindings flow-def)
+      (cg-flow/run-flow
+       flow-def
+       (assoc (select-keys opts [:timeout-ms])
+              :name (:name flow-model)
+              :pids (mapv #(wire-pid flow-model (:id %))
+                          (filter #(= :operation (:type %)) (:nodes flow-model)))
+              :triggers (source-proc-ids flow-model)
+              :complete-data (fn [results]
+                               (merge (row-errors results)
+                                      #?(:clj (when (some? results)
+                                                {:results-preview (results-preview results)})))))))))
 
 ;; cg.dsl loads on first use, because a require of it here makes a cycle.
 #?(:clj (def ^:private cg-context-atom (atom nil)))

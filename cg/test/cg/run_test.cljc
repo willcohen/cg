@@ -335,6 +335,15 @@
            ['cg.geo/boundary {} "LinearRing"]]))
 
 #?(:clj
+   (deftest run-model-builds-its-flow-one-time
+     (let [model (run/eval-cg "(require '[cg.macros :refer [table->]]) (table-> :input (rc-incr))")
+           builds (atom 0)
+           build run/model->flow]
+       (with-redefs [run/model->flow (fn [& args] (swap! builds inc) (apply build args))]
+         (run/run-model model {:input (dataset/->dataset [{:n 1}])} {:timeout-ms 15000}))
+       (is (= 1 @builds)))))
+
+#?(:clj
    (deftest a-group-between-two-row-ops-runs-in-order
      ;; plan-fusion fuses the row ops that are next in :nodes. The expansion of
      ;; transform-crs must stay between the two rc-incr rungs.

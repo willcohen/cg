@@ -41,10 +41,12 @@ jobs:
         run: cd cg-app && bb test:app
       - name: Test the extension
         run: cd cg-vscode && npm test
+      # bin/cg.mjs runs on the modules that test:cljs compiled. bb node-run
+      # compiles cg again.
       - name: Run a file on Node
         run: |
           cd cg
-          bb node-run examples/simple.cg
+          node --experimental-wasm-exnref bin/cg.mjs run examples/simple.cg
           node --experimental-wasm-exnref bin/cg.mjs show-model test/fixtures/op-model.cg
       # npm run dev builds the cg-app part through direnv, which CI does not
       # have.
@@ -101,8 +103,10 @@ jobs:
           path: |
             ~/.m2
             ~/.gitlibs
-            ~/.clojure/.cpcache
+            cg/.cpcache
+            cg-app/.cpcache
           key: jvm-${{ hashFiles('**/deps.edn') }}
+          restore-keys: jvm-
       # The JVM parser reads its grammar from cg/node_modules. The extension
       # suite needs the other two.
       - name: Install the packages

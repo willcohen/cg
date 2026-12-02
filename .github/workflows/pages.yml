@@ -22,7 +22,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-          package-manager-cache: false
+          cache: npm
+          cache-dependency-path: |
+            cg/package-lock.json
+            cg-app/package-lock.json
       - uses: DeLaGuardo/setup-clojure@13.6.1
         with:
           bb: 1.13.220

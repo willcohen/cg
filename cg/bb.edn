@@ -8,6 +8,13 @@
 
   :init
   (do
+    ;; npm writes node_modules/.package-lock.json on each install. A dependency
+    ;; bump makes package-lock.json the newer file.
+    (defn npm-install-due? []
+      (let [installed "node_modules/.package-lock.json"]
+        (or (not (fs/exists? installed))
+            (seq (fs/modified-since installed ["package-lock.json"])))))
+
     ;; JVM tasks need the GraalVM CE 25 JDK (pinned by flake.nix) so the
     ;; embedded Truffle guests (PROJ wasm, web-tree-sitter parser) JIT via
     ;; libgraal instead of running interpreted (~6x slower). The fallback is
@@ -101,9 +108,9 @@
 
   squint
   {:doc "Compile ClojureScript using squint-cljs and bundle with esbuild"
-   :depends [npm:install]
    :task
    (do
+     (when (npm-install-due?) (tasks/run 'npm:install))
      (println "Compiling ClojureScript with squint...")
      (let [files ["src/cg/util.cljc"
                   "src/cg/math.cljc"
@@ -142,15 +149,15 @@
                   "src/cg/cli.cljc"]]
        ;; No delete first: a consumer that imports src/cg/*.mjs during a
        ;; rebuild would get ERR_MODULE_NOT_FOUND.
-       (doseq [file files]
-         (println (str "  Compiling " file "..."))
-         (let [result (tasks/shell {:continue true :out :string :err :string}
-                                   "npx" "squint" "compile" file)]
-           (when (seq (:out result)) (print (:out result)))
-           (when (seq (:err result)) (print (:err result)))
-           (when (not= 0 (:exit result))
-             (throw (ex-info (str "squint compile failed for " file)
-                             {:exit (:exit result) :file file})))))
+       ;; One squint process for all files, because a process start costs
+       ;; more than a file. Its output differs from that of a process for each
+       ;; file only in the numbers of generated names.
+       (let [result (apply tasks/shell {:continue true :out :string :err :string}
+                           "npx" "squint" "compile" files)]
+         (when (seq (:out result)) (print (:out result)))
+         (when (seq (:err result)) (print (:err result)))
+         (when (not= 0 (:exit result))
+           (throw (ex-info "squint compile failed" {:exit (:exit result)}))))
 
        (println "✓ Squint compilation complete.")
        (println "Bundling with esbuild...")
@@ -176,7 +183,6 @@
 
   squint:watch
   {:doc "Watch cg source files and auto-rebuild with squint on changes"
-   :depends [npm:install]
    :task
    (do
      (println "Watching cg source files for changes...")
@@ -204,16 +210,13 @@ place (test/cg/*.mjs) and local requires resolve as relative module specifiers."
    :task
    (let [files (concat cljs-test-helpers cljs-test-suites)]
      (println "Compiling cljc test suites with squint...")
-     (doseq [file files]
-       (println (str "  Compiling " file "..."))
-       (let [result (tasks/shell {:continue true :out :string :err :string}
-                                 "npx" "squint" "compile"
-                                 "--paths" "." "--output-dir" "." file)]
-         (when (seq (:out result)) (print (:out result)))
-         (when (seq (:err result)) (print (:err result)))
-         (when (not= 0 (:exit result))
-           (throw (ex-info (str "squint test compile failed for " file)
-                           {:exit (:exit result) :file file})))))
+     ;; One process for all files, as in the task squint.
+     (let [result (apply tasks/shell {:continue true :out :string :err :string}
+                         "npx" "squint" "compile" "--paths" "." "--output-dir" "." files)]
+       (when (seq (:out result)) (print (:out result)))
+       (when (seq (:err result)) (print (:err result)))
+       (when (not= 0 (:exit result))
+         (throw (ex-info "squint test compile failed" {:exit (:exit result)}))))
      (println "✓ cljc test suites compiled."))}
 
   test:cljs
