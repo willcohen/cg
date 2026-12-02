@@ -7,7 +7,8 @@
 (ns cg-gui.map.core
   "MapLibre map code shared by the cg-app MapPanel and the cg-vscode webview. It
    needs no React or app state: only maplibre-gl, the basemap and the sync plan."
-  (:require [cg-gui.map.popup :as popup]
+  (:require [cg-gui.map.legend :as lg]
+            [cg-gui.map.popup :as popup]
             [cg-gui.map.sync :as ms]))
 
 (def ^:private osm-us-tiles "https://tiles.openstreetmap.us/vector/openmaptiles/{z}/{x}/{y}.mvt")
@@ -223,18 +224,43 @@
 
 (declare var-layer-ids)
 
+;; The legend state of cg-gui.map.legend, and #js [#js {:var :spec}] of the
+;; last sync, which gives the default order.
+(defonce ^:private !view (atom nil))
+(defonce ^:private !drawn (atom #js []))
+
+(defn set-view!
+  "Replaces the legend state. A test starts from a state of its own."
+  [view]
+  (reset! !view view))
+
+(defn- var-view [var-name]
+  (some-> @!view (aget "vars") (aget var-name)))
+
+(defn- var-filter
+  "The filter of the layers of `var-name`: the focus on `v` when its spec
+   has a :link-key, and its hidden values when its style has categories."
+  [info var-name v]
+  (let [k     (link-key-of info)
+        style (some-> info (aget "style"))
+        prop  (when (= "categorical" (some-> style (aget "mode")))
+                (aget style "category-property"))]
+    (lg/all-filter (focus-filter k v)
+                   (lg/hidden-filter prop (some-> (var-view var-name) (aget "hidden"))))))
+
 (defn apply-focus!
   "Shows only the features of the value `v` in each layer of a var of
-   `infos` with a :link-key. nil shows each feature again."
+   `infos` with a :link-key, and in no layer the hidden values of the
+   legend. nil shows each feature but the hidden ones again."
   [m infos v]
   (reset! !focus v)
   (.forEach (js/Object.keys infos)
             (fn [var-name]
-              (when-let [k (some-> (aget infos var-name) (aget "spec") (aget "link-key"))]
+              (let [f (var-filter (aget infos var-name) var-name v)]
                 (.forEach (var-layer-ids var-name)
                           (fn [id]
                             (when (.getLayer m id)
-                              (.setFilter m id (focus-filter k v)))))))))
+                              (.setFilter m id f))))))))
 
 (defn install-inspect!
   "Installs identify: a click on a feature selects it and shows its card, and a
@@ -740,6 +766,102 @@
   (js-delete @!layer-info var-name)
   nil)
 
+(defn shown-infos
+  "The layer infos of `infos` (var name to info) whose var the legend state
+   `view` does not hide."
+  [infos view]
+  (.map (.filter (js/Object.keys infos)
+                 (fn [v] (not (false? (some-> view (aget "vars") (aget v) (aget "visible"))))))
+        (fn [v] (aget infos v))))
+
+(defn apply-visibility!
+  "Shows or hides the layers of each var of the legend state, and the
+   basemap buildings when no shown layer replaces them."
+  [m]
+  (when-let [vars (some-> @!view (aget "vars"))]
+    (.forEach (js/Object.keys vars)
+              (fn [var-name]
+                (let [shown? (not (false? (aget (aget vars var-name) "visible")))]
+                  (.forEach (var-layer-ids var-name)
+                            (fn [id]
+                              (when (.getLayer m id)
+                                (.setLayoutProperty m id "visibility" (if shown? "visible" "none")))))))))
+  (show-basemap-buildings! m (not (replaces-basemap-buildings? (shown-infos @!layer-info @!view)))))
+
+(defn- move-class!
+  "Moves the layers `ids`, bottom first, each one just under the layer above
+   the top one of them, therefore they end in this order at the place of
+   their class."
+  [m ids]
+  (let [ids    (.filter ids (fn [id] (.getLayer m id)))
+        anchor (lg/anchor-above (.getLayersOrder m) ids)]
+    (.forEach ids (fn [id] (if anchor (.moveLayer m id anchor) (.moveLayer m id))))))
+
+(defn apply-order!
+  "Draws the vars of `order`, top first, in that order: the fills among the
+   fills, under the basemap buildings, and the lines and points among the
+   lines and points, over each fill outline. The labels go on top in the
+   same order. `kind-of` gives the layer type of a var."
+  [m order kind-of]
+  (let [c      (lg/draw-classes order kind-of)
+        fills  (aget c "fills")
+        others (aget c "others")]
+    (move-class! m (.map fills (fn [v] (str "cgdata-" v))))
+    (move-class! m (.concat (.flatMap fills (fn [v] #js [(str "cgcase-" v) (str "cghi-" v)]))
+                            (.flatMap others (fn [v] #js [(str "cgcase-" v) (str "cghi-" v)
+                                                          (str "cgdata-" v)]))))
+    (.forEach (.reverse (.slice order))
+              (fn [v] (when (.getLayer m (str "cglabel-" v)) (.moveLayer m (str "cglabel-" v)))))))
+
+(defn view-order
+  "The order of the legend and the draw, top first (legend/view-order)."
+  []
+  (if @!view (lg/view-order @!view @!drawn) #js []))
+
+(defn view-vars
+  "#js {var view} of the legend state."
+  []
+  (or (some-> @!view (aget "vars")) #js {}))
+
+(defn- kind-of [var-name]
+  (some-> (layer-info var-name) (aget "style") (aget "layer-type")))
+
+(defn apply-view!
+  "Applies the legend state to `m`: visibility, filters and order."
+  [m]
+  (apply-visibility! m)
+  (apply-focus! m @!layer-info @!focus)
+  (apply-order! m (view-order) kind-of))
+
+(defn- update-var-view! [var-name k v]
+  (when-let [view (var-view var-name)]
+    (aset view k v)))
+
+(defn set-var-visible!
+  "Shows or hides the layers of `var-name`, and keeps the choice."
+  [m var-name shown?]
+  (update-var-view! var-name "visible" shown?)
+  (apply-visibility! m))
+
+(defn set-hidden-values!
+  "Hides the features of the values `hidden` of `var-name`, and keeps the
+   choice."
+  [m var-name hidden]
+  (update-var-view! var-name "hidden" hidden)
+  (apply-focus! m @!layer-info @!focus))
+
+(defn set-collapsed!
+  "Folds or unfolds the legend rows of `var-name`."
+  [var-name collapsed?]
+  (update-var-view! var-name "collapsed" collapsed?))
+
+(defn set-order!
+  "Draws the layers in `order`, top first, and keeps it as the order of the
+   user."
+  [m order]
+  (when @!view (aset @!view "order" order))
+  (apply-order! m (view-order) kind-of))
+
 ;; 0 for fills, 1 for lines. Fills go first (bottom), because a line under a
 ;; polygon is not visible.
 (defn- fill-first-rank [l]
@@ -756,9 +878,12 @@
     (.forEach (aget plan "remove")
               (fn [layer-id] (remove-var! m (.substring layer-id 7))))
     (.forEach upserts (fn [l] (upsert-layer! m added l)))
-    (show-basemap-buildings! m (not (replaces-basemap-buildings? (js/Object.values @!layer-info))))
-    ;; A new or restyled layer has no filter, therefore the focus goes on again.
-    (when (some? @!focus) (apply-focus! m @!layer-info @!focus))
+    ;; A new or restyled layer has no filter and is visible, therefore the
+    ;; legend state goes on again.
+    (reset! !drawn (.map (.filter layers (fn [l] (aget l "geojson")))
+                         (fn [l] #js {:var (aget l "var") :spec (aget l "spec")})))
+    (reset! !view (lg/merge-view @!view @!drawn))
+    (apply-view! m)
     (when (pos? (.-length added))
       (when-let [bounds (ms/bounds-of added)]
         (.fitBounds m bounds #js {:padding 50 :animate true})))))

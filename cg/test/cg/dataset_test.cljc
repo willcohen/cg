@@ -475,6 +475,17 @@
            (get-in out [:spec :popup])))
     (is (nil? (get-in (dataset/map-layer ds) [:spec :popup])))))
 
+(deftest map-layer-passes-the-start-state-of-the-legend
+  (let [ds   (dataset/->dataset [{:geometry (f/point 0 0) :grade "good"}])
+        keys [:visible :collapsed :hidden :group]
+        out  (dataset/map-layer ds {:color-by :grade :visible false :collapsed true
+                                    :hidden [:bad "worse" nil] :group "Grades"})]
+    (is (= {:visible false :collapsed true :hidden ["bad" "worse" ""] :group "Grades"}
+           (select-keys (:spec out) keys))
+        "a hidden value is the name of the feature value, and nil is the empty name
+         that the map gives a feature with no value")
+    (is (every? nil? (vals (select-keys (:spec (dataset/map-layer ds)) keys))))))
+
 (deftest map-layer-defaults-are-quiet
   (testing "with no opts the sink still produces a drawable layer and a spec
             that asks for nothing, so the map styles it as it always has"

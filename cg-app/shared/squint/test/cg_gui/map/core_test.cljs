@@ -55,6 +55,54 @@
     (mc/apply-focus! m infos nil)
     (is (= "none" (aget filters "cglabel-sheds")))))
 
+(deftest a-hidden-value-goes-with-the-focus
+  (let [infos   #js {"sheds" #js {:spec  #js {"link-key" "parcel-id"}
+                                  :style #js {:mode "categorical" :category-property "status"}}}
+        filters #js {}
+        shown   #js {}
+        m       #js {:getLayer          (fn [id] (= "cgdata-sheds" id))
+                     :getLayersOrder    (fn [] #js [])
+                     :setFilter         (fn [id f] (aset filters id (if f (js/JSON.stringify f) "none")))
+                     :setLayoutProperty (fn [id _ v] (aset shown id v))}
+        hide    "[\"!\",[\"in\",[\"to-string\",[\"get\",\"status\"]],[\"literal\",[\"closed\"]]]]"]
+    (mc/set-view! #js {:vars #js {"sheds" #js {:visible false :hidden #js ["closed"]}} :order nil})
+    (mc/apply-focus! m infos "7")
+    (is (= (str "[\"all\",[\"==\",[\"to-string\",[\"get\",\"parcel-id\"]],\"7\"]," hide "]")
+           (aget filters "cgdata-sheds")))
+    (mc/apply-focus! m infos nil)
+    (is (= hide (aget filters "cgdata-sheds")) "the hidden value stays with no focus")
+    (mc/apply-visibility! m)
+    (is (= "none" (aget shown "cgdata-sheds")))
+    (mc/set-view! nil)))
+
+;; The map holds the land, two fills under the buildings of the basemap,
+;; their outlines and one line above them, and a place label on top.
+(deftest the-map-draws-the-layers-in-the-legend-order
+  (let [order (atom #js ["land" "cgdata-f1" "cgdata-f2" "building" "cgcase-f1" "cghi-f1"
+                         "cgcase-f2" "cghi-f2" "cgcase-l1" "cghi-l1" "cgdata-l1" "place-label"])
+        m     #js {:getLayersOrder (fn [] (.slice @order))
+                   :getLayer       (fn [id] (.includes @order id))
+                   :moveLayer      (fn [id before]
+                                     (let [o (.filter @order (fn [x] (not= x id)))
+                                           i (if before (.indexOf o before) (.-length o))]
+                                       (.splice o i 0 id)
+                                       (reset! order o)))}
+        kinds #js {"f1" "fill" "f2" "fill" "l1" "line"}]
+    (mc/apply-order! m #js ["f1" "l1" "f2"] (fn [v] (aget kinds v)))
+    (is (= ["land" "cgdata-f2" "cgdata-f1" "building" "cgcase-f2" "cghi-f2" "cgcase-f1" "cghi-f1"
+            "cgcase-l1" "cghi-l1" "cgdata-l1" "place-label"]
+           (vec @order))
+        "f1 goes over f2, and each fill stays under the line and the basemap buildings")))
+
+;; A layer that replaces the basemap buildings gives them back when the
+;; legend hides it.
+(deftest a-hidden-layer-does-not-replace-the-basemap-buildings
+  (let [infos #js {"footprints" #js {:spec #js {"replaces-basemap-buildings" true}}
+                   "sheds"      #js {:spec #js {:kind "fill"}}}]
+    (is (mc/replaces-basemap-buildings? (mc/shown-infos infos #js {:vars #js {}})))
+    (is (not (mc/replaces-basemap-buildings?
+              (mc/shown-infos infos #js {:vars #js {"footprints" #js {:visible false}}}))))))
+
 (.then (js/Promise.resolve (t/run-tests))
        (fn [results]
          (let [fail (or (get results "fail") 0)

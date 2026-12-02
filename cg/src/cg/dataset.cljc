@@ -2351,9 +2351,12 @@
    :replaces-basemap-buildings (the host hides the buildings of its basemap
    while the layer is on the map), :link-key (a column: a click on a
    feature focuses its value, and each layer with a :link-key then shows
-   only the features of that value). Needs EPSG:4326. On the JVM, the
-   metadata key :dataset of the layer holds `dataset`, because a backend
-   session keeps it and the host gets only the GeoJSON."
+   only the features of that value). The start state of the legend:
+   :visible (false starts the layer hidden), :collapsed (true folds its
+   rows), :hidden (the values of :color-by that start hidden, nil for no
+   value), :group (the name of its group in the legend). Needs EPSG:4326.
+   On the JVM, the metadata key :dataset of the layer holds `dataset`,
+   because a backend session keeps it and the host gets only the GeoJSON."
   ([dataset] (map-layer dataset nil))
   ([dataset opts]
    (let [opts (plain-spec opts)
@@ -2379,7 +2382,13 @@
                        :offset (:offset opts)
                        :opacity (:opacity opts)
                        :counts (:counts opts)
-                       :replaces-basemap-buildings (:replaces-basemap-buildings opts)}}]
+                       :replaces-basemap-buildings (:replaces-basemap-buildings opts)
+                       :visible (:visible opts)
+                       :collapsed (:collapsed opts)
+                       ;; The map reads a feature with no value as the empty name.
+                       :hidden (when-let [h (:hidden opts)]
+                                 (mapv #(if (nil? %) "" (str (value-name %))) h))
+                       :group (some-> (:group opts) value-name str)}}]
      #?(:clj (with-meta layer {:dataset dataset}) :cljs layer))))
 
 (defn report-table

@@ -9,6 +9,7 @@
    draws the layers of a run or of cg/layers, and evaluates the forms of the
    JS REPL. `post` sends a message to the host."
   (:require [cg-gui.map.core :as mc]
+            [cg-gui.map.legend :as lg]
             [cg-gui.map.popup :as popup]
             [cg-gui.map.queue :as queue]
             [cg-gui.run.js :as run-js]
@@ -97,28 +98,57 @@
                    (res m)
                    (.once m "idle" (fn [] (res m)))))))
 
-(defn- set-visible! [^js m var-name shown?]
-  (doseq [id (.getLayersOrder m)]
-    (when (= var-name (.replace id #"^cg[a-z]+-" ""))
-      (.setLayoutProperty m id "visibility" (if shown? "visible" "none")))))
+;; The legend keeps the map and the layers of the last draw, because each
+;; choice in it draws the legend again from the state of map-core.
+(def ^:private !legend (atom nil))
+;; group -> true for a folded group. A group starts unfolded.
+(def ^:private !folded-groups (atom #js {}))
+;; #js {:kind "var" or "group" :vars :group} of the drag in progress.
+(def ^:private !drag (atom nil))
 
-;; The checkbox reads the visibility on the map, because a draw must keep the
-;; choice of the user.
-(defn- layer-toggle [^js m var-name]
+(declare render-legend!)
+
+(defn- redraw-legend! []
+  (when-let [^js l @!legend]
+    (render-legend! (.-m l) (.-layers l))))
+
+(defn- checkbox [checked? on-change]
   (let [cb (popup/el "input" nil nil)]
     (set! (.-type cb) "checkbox")
-    (set! (.-checked cb) (not= "none" (.getLayoutProperty m (str "cgdata-" var-name) "visibility")))
-    (.addEventListener cb "change" (fn [_] (set-visible! m var-name (.-checked cb))))
-    (popup/append! (popup/el "label" "cg-map-legend-name" nil)
-                   #js [cb (js/document.createTextNode var-name)])))
+    (set! (.-checked cb) checked?)
+    (.addEventListener cb "change" (fn [_] (on-change (.-checked cb))))
+    cb))
 
-(defn- legend-row [kind ^js row]
-  (let [sw (popup/el "span" "cg-map-swatch" nil)
-        n (aget row "count")]
+(defn- caret [folded? on-click]
+  (let [b (popup/el "button" "cg-map-legend-caret" (if folded? "▸" "▾"))]
+    (.setAttribute b "type" "button")
+    (.setAttribute b "aria-expanded" (str (not folded?)))
+    (.addEventListener b "click" (fn [_] (on-click (not folded?))))
+    b))
+
+;; The empty name stands for no value, as in the filter of legend/hidden-filter.
+(defn- row-key [^js row]
+  (let [v (aget row "value")] (if (some? v) (str v) "")))
+
+(defn- legend-row [^js m var-name kind hidden categorical? ^js row]
+  (let [sw   (popup/el "span" "cg-map-swatch" nil)
+        n    (aget row "count")
+        k    (row-key row)
+        off? (.includes hidden k)
+        li   (popup/el "li" (str "cg-map-legend-row" (when off? " is-hidden")) nil)]
     (.setAttribute sw "data-kind" kind)
     (.setProperty (.-style sw) "--cg-swatch" (aget row "swatch-color"))
-    (popup/append! (popup/el "li" "cg-map-legend-row" nil)
-                   #js [sw
+    (popup/append! li
+                   #js [(when categorical?
+                          (checkbox (not off?)
+                                    (fn [on?]
+                                      (mc/set-hidden-values!
+                                       m var-name
+                                       (if on?
+                                         (.filter hidden (fn [h] (not= h k)))
+                                         (.concat hidden #js [k])))
+                                      (redraw-legend!))))
+                        sw
                         (popup/el "span" "cg-map-legend-label" (aget row "label"))
                         (popup/el "span" "cg-map-legend-count"
                                   (when (number? n) (.toLocaleString n "en-US")))])))
@@ -132,24 +162,143 @@
       (popup/el "div" "cg-map-legend-title"
                 (str "showing " shown " of " total " rows (zoom to street level for all)")))))
 
-(defn- legend-section [^js m layers ^js legend]
-  (let [var-name (aget legend "var")
-        sec (popup/el "section" "cg-map-legend-layer" nil)]
-    (.setAttribute sec "data-layer" var-name)
-    (popup/append! sec #js [(layer-toggle m var-name)
-                            (when-let [t (aget legend "title")]
-                              (popup/el "div" "cg-map-legend-title" t))
-                            (truncation-note (.find layers (fn [l] (= var-name (aget l "var")))))
-                            (popup/append! (popup/el "ul" "cg-map-legend-rows" nil)
-                                           (.map (aget legend "rows")
-                                                 (fn [row] (legend-row (aget legend "layer-type") row))))])))
+(defn- drop-side
+  "\"before\" or \"after\": the half of the element `el` under the pointer."
+  [^js e ^js el]
+  (let [r (.getBoundingClientRect el)]
+    (if (< (.-clientY e) (+ (.-top r) (/ (.-height r) 2))) "before" "after")))
 
-(defn- render-legend! [^js m layers]
+(defn- clear-drop! [^js el]
+  (.remove (.-classList el) "cg-drop-before" "cg-drop-after"))
+
+(defn- drop-target!
+  "Makes `el` a drop target. (accepts? drag) tells if the drag can drop
+   here. A drop puts the vars of the drag before `before`, or before
+   `after` on the lower half: the var after the target, nil at the end."
+  [^js el accepts? before after]
+  (.addEventListener el "dragover"
+                     (fn [^js e]
+                       (when (and @!drag (accepts? @!drag))
+                         (.preventDefault e)
+                         (.stopPropagation e)
+                         (clear-drop! el)
+                         (.add (.-classList el) (str "cg-drop-" (drop-side e el))))))
+  (.addEventListener el "dragleave" (fn [_] (clear-drop! el)))
+  (.addEventListener el "drop"
+                     (fn [^js e]
+                       (when-let [^js d @!drag]
+                         (when (accepts? d)
+                           (.preventDefault e)
+                           (.stopPropagation e)
+                           (clear-drop! el)
+                           (when-let [^js l @!legend]
+                             (let [target (if (= "before" (drop-side e el)) before after)]
+                               (mc/set-order! (.-m l) (lg/move-before (mc/view-order) (.-vars d) target))))
+                           (reset! !drag nil)
+                           (redraw-legend!))))))
+
+(defn- drag-source! [^js el drag]
+  (.setAttribute el "draggable" "true")
+  (.addEventListener el "dragstart"
+                     (fn [^js e]
+                       (.stopPropagation e)
+                       (reset! !drag drag)
+                       (set! (.-effectAllowed (.-dataTransfer e)) "move")
+                       (.setData (.-dataTransfer e) "text/plain" (.join (.-vars drag) ","))))
+  (.addEventListener el "dragend" (fn [_] (reset! !drag nil))))
+
+(defn- layer-section
+  "The section of the var `var-name` with its legend `legend`. `group` is
+   its group or nil, `after` the var after it in its drop scope."
+  [^js m ^js legend ^js view group after layers]
+  (let [var-name     (aget legend "var")
+        rows         (aget legend "rows")
+        categorical? (some? (aget legend "title"))
+        folded?      (true? (aget view "collapsed"))
+        hidden       (or (aget view "hidden") #js [])
+        sec          (popup/el "section" "cg-map-legend-layer" nil)
+        head         (popup/el "div" "cg-map-legend-head" nil)]
+    (.setAttribute sec "data-layer" var-name)
+    (popup/append! head
+                   #js [(caret folded? (fn [f] (mc/set-collapsed! var-name f) (redraw-legend!)))
+                        (popup/append! (popup/el "label" "cg-map-legend-name" nil)
+                                       #js [(checkbox (not (false? (aget view "visible")))
+                                                      (fn [on?]
+                                                        (mc/set-var-visible! m var-name on?)
+                                                        (redraw-legend!)))
+                                            (js/document.createTextNode var-name)])])
+    (drag-source! sec #js {:kind "var" :vars #js [var-name] :group group})
+    (drop-target! sec (fn [d] (lg/accepts-drop? group d)) var-name after)
+    (popup/append! sec
+                   #js [head
+                        (when-not folded?
+                          (when-let [t (aget legend "title")]
+                            (popup/el "div" "cg-map-legend-title" t)))
+                        (truncation-note (.find layers (fn [l] (= var-name (aget l "var")))))
+                        (when-not folded?
+                          (popup/append! (popup/el "ul" "cg-map-legend-rows" nil)
+                                         (.map rows (fn [row]
+                                                      (legend-row m var-name (aget legend "layer-type")
+                                                                  hidden categorical? row)))))])))
+
+(defn- group-section [^js m by-var vars ^js item after layers]
+  (let [g       (aget item "group")
+        members (aget item "vars")
+        folded? (true? (aget @!folded-groups g))
+        state   (lg/group-state vars members)
+        cb      (checkbox (= "all" state)
+                          (fn [on?]
+                            (.forEach members (fn [v] (mc/set-var-visible! m v on?)))
+                            (redraw-legend!)))
+        sec     (popup/el "section" "cg-map-legend-group" nil)
+        head    (popup/el "div" "cg-map-legend-head cg-map-legend-group-head" nil)]
+    (set! (.-indeterminate cb) (= "some" state))
+    (.setAttribute sec "data-group" g)
+    (popup/append! head
+                   #js [(caret folded? (fn [f] (aset @!folded-groups g f) (redraw-legend!)))
+                        (popup/append! (popup/el "label" "cg-map-legend-name" nil)
+                                       #js [cb (js/document.createTextNode g)])
+                        (popup/el "span" "cg-map-legend-count" (str (.-length members)))])
+    (drag-source! sec #js {:kind "group" :vars members :group nil})
+    (drop-target! sec (fn [d] (lg/accepts-drop? nil d)) (aget members 0) after)
+    (popup/append! sec
+                   #js [head
+                        (when-not folded?
+                          (popup/append! (popup/el "div" "cg-map-legend-group-body" nil)
+                                         (.map members
+                                               (fn [v i]
+                                                 (layer-section m (aget by-var v) (aget vars v) g
+                                                                (or (aget members (inc i)) after)
+                                                                layers)))))])))
+
+(defn- index-by-var
+  "The legends `legends` (mc/legends) by var name."
+  [legends]
+  (let [out #js {}]
+    (.forEach legends (fn [l] (aset out (aget l "var") l)))
+    out))
+
+(defn- render-legend!
+  "The legend of `layers` in the order and with the choices of the legend
+   state of map-core: an item for each group and for each var with no
+   group."
+  [^js m layers]
+  (reset! !legend #js {:m m :layers layers})
   (when-let [box (js/document.getElementById "cg-map-legend")]
-    (let [legends (mc/legends layers)]
+    (let [by-var (index-by-var (mc/legends layers))
+          vars   (mc/view-vars)
+          order  (.filter (mc/view-order) (fn [v] (and (aget by-var v) (aget vars v))))
+          items  (lg/legend-items order vars)]
       (.replaceChildren box)
-      (popup/append! box (.map legends (fn [lg] (legend-section m layers lg))))
-      (set! (.-hidden box) (zero? (.-length legends))))))
+      (popup/append! box
+                     (.map items
+                           (fn [item i]
+                             (let [after (some-> (aget items (inc i)) (aget "vars") (aget 0))]
+                               (if (some? (aget item "group"))
+                                 (group-section m by-var vars item after layers)
+                                 (let [v (aget (aget item "vars") 0)]
+                                   (layer-section m (aget by-var v) (aget vars v) nil after layers)))))))
+      (set! (.-hidden box) (zero? (.-length order))))))
 
 (defn- ^:async draw! [map-ready layers]
   (let [m (await (when-styled (await map-ready)))]
