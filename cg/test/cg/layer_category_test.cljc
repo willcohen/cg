@@ -5,8 +5,8 @@
 ;; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 (ns cg.layer-category-test
-  "The change between two category maps and its patch over the first map,
-   on both runtimes. Each square is made up."
+  "The change between two category maps, its patch over the first map, and
+   a dataset as a literal, on both runtimes. Each square is made up."
   #?(:clj (:require [clojure.test :refer [deftest is use-fixtures]]
                     [cg.run :as run])
      :cljs (:require [cljs.test :refer [deftest is]]
@@ -78,6 +78,28 @@
                     more (ds/->dataset (conj (vec (ds/rows after :as-maps)) {:zone \"R9\" :geometry line}))]
                 (mapv (fn [r] [(:before r) (:after r) (rnd (geo/area (:geometry r)))])
                       (ds/rows (layer/category-changes before more :zone {:min-area 1.0}) :as-maps)))"))))
+
+(deftest a-dataset-goes-to-a-literal-and-comes-back
+  (is (= [{:crs "EPSG:2249" :precision 1 :columns [:before :after]}
+          [[nil "R2" 50.0] ["R2" "R3" 50.0]]
+          "EPSG:2249"]
+         (ev "(let [lit  (layer/dataset->literal changes {:crs \"EPSG:2249\" :precision 1
+                                                         :columns [:before :after]})
+                    back (layer/literal->dataset lit)]
+                [(dissoc lit :rows)
+                 (mapv (fn [r] [(:before r) (:after r) (rnd (geo/area (:geometry r)))])
+                       (ds/rows back :as-maps))
+                 (layer/get-dataset-crs back)])"))))
+
+;; The rounding of a literal can make a ring cross itself, as this bowtie
+;; does. Each triangle is 25; a buffer of zero width keeps one of them.
+(deftest a-literal-comes-back-valid
+  (is (= [true 50.0]
+         (ev "(let [bow  (f/polygon [[0 0] [10 10] [10 0] [0 10] [0 0]])
+                    back (layer/literal->dataset {:crs \"EPSG:2249\" :precision 0 :columns []
+                                                :rows [[(twkb/->text bow 0)]]})
+                    g    (:geometry (first (ds/rows back :as-maps)))]
+                [(geo/valid? g) (rnd (geo/area g))])"))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))

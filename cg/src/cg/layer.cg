@@ -1,12 +1,14 @@
 (ns cg.layer
   "What a dataset needs to be a layer of an analysis or of the map: the
    CRS of the dataset and its tag, a spatial index, a reprojection on the
-   worker pool, the read of a cached layer, and the change between two
-   category maps. The caller gives the paths and the CRS."
+   worker pool, the read of a cached layer, the change between two
+   category maps, and a dataset written as a literal. The caller gives the
+   paths and the CRS."
   (:require [cg.dataset :as ds]
             [cg.feature :as f]
             [cg.geo :as geo]
             [cg.run :as run]
+            [cg.twkb :as twkb]
             [cg.util :as util]
             [cg.macros :refer [table->]]))
 
@@ -191,3 +193,31 @@
                             (assoc row :geometry g))))
                       (ds/rows base :as-maps))]
     (ds/->dataset (into (vec patched) kept))))
+
+(defn dataset->literal
+  "`dataset` as data that a module can hold as text:
+   {:crs :precision :columns [...] :rows [[...] ...]}. Each row holds the
+   values of `columns` of `opts`, then its geometry as base64 TWKB with
+   :precision decimal digits. :crs is the tag of `opts`, else the CRS of
+   the dataset."
+  [dataset opts]
+  (let [columns   (vec (:columns opts))
+        precision (:precision opts)]
+    {:crs       (or (:crs opts) (get-dataset-crs dataset))
+     :precision precision
+     :columns   columns
+     :rows      (mapv (fn [r] (conj (mapv #(get r %) columns) (twkb/->text (:geometry r) precision)))
+                      (ds/rows dataset :as-maps))}))
+
+(defn literal->dataset
+  "The dataset of `literal`, a result of dataset->literal, with the CRS tag
+   and the CRS on each geometry. Each geometry is made valid, because the
+   rounding to :precision can make a ring touch itself."
+  [literal]
+  (let [{:keys [crs columns rows]} literal
+        n (count columns)]
+    (tag-crs (ds/->dataset (mapv (fn [r]
+                                   (assoc (zipmap columns (take n r))
+                                          :geometry (f/set-crs (geo/make-valid (twkb/<-text (nth r n))) crs)))
+                                 rows))
+             crs)))
