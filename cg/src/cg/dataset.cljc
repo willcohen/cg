@@ -1626,26 +1626,21 @@
          (trace/busy-end! busy)
          (js/Float64Array. buf-f64)))
 
-     (defn- has-z?
-       [geom]
-       (let [c (js/globalThis.wasmts.geom.getCoordinate geom)
-             z (when c (.-z c))]
-         (and (number? z) (not (js/Number.isNaN z)))))
-
      ;; Not an async fn: squint puts each pass of a dotimes in an async fn
      ;; of its own when the loop is in an async fn.
      (defn- xy->proj-coords
-       "The input of PROJ, one Float64Array of stride 4 (x y 0 0). `offsets`
-        has the first vertex of each geometry and, last, the vertex count."
+       "The input of PROJ, one Float64Array of stride 4 (x y 0 0), from
+        `flats`, arrays of stride 3 (x y z). `offsets` has the first vertex
+        of each geometry and, last, the vertex count."
        [flats offsets]
        (let [n (.-length flats)
              coords (js/Float64Array. (* 4 (aget offsets n)))]
          (dotimes [i n]
            (let [flat (aget flats i)
                  off (aget offsets i)]
-             (dotimes [k (quot (.-length flat) 2)]
-               (aset coords (* 4 (+ off k)) (aget flat (* 2 k)))
-               (aset coords (inc (* 4 (+ off k))) (aget flat (inc (* 2 k)))))))
+             (dotimes [k (quot (.-length flat) 3)]
+               (aset coords (* 4 (+ off k)) (aget flat (* 3 k)))
+               (aset coords (inc (* 4 (+ off k))) (aget flat (inc (* 3 k)))))))
          coords))
 
      ;; WasmTS reads the array one element for each call, so a geometry gets
@@ -1670,13 +1665,16 @@
          (await (each-index
                  n
                  (fn [i]
-                   (let [g (nth geoms i)]
-                     (if (has-z? g)
+                   ;; One WasmTS call for each geometry, because the call
+                   ;; costs more than its coordinates. A 2D vertex has a NaN
+                   ;; z, and the vertices of a geometry share one dimension.
+                   (let [flat (js/globalThis.wasmts.geom.getCoordinatesFlat (nth geoms i) 3)]
+                     (if (and (pos? (.-length flat))
+                              (not (js/Number.isNaN (aget flat 2))))
                        (set! (.-z st) true)
-                       (let [flat (js/globalThis.wasmts.geom.getCoordinatesFlat g)]
-                         (aset flats i flat)
-                         (aset offsets (inc i)
-                               (+ (aget offsets i) (quot (.-length flat) 2)))))))))
+                       (do (aset flats i flat)
+                           (aset offsets (inc i)
+                                 (+ (aget offsets i) (quot (.-length flat) 3)))))))))
          (when-not (.-z st)
            (let [coords (xy->proj-coords flats offsets)
                  moved (if (zero? (.-length coords))
