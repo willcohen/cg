@@ -42,7 +42,10 @@ jobs:
       - name: Test the extension
         run: cd cg-vscode && npm test
       - name: Run a file on Node
-        run: cd cg && bb node-run examples/simple.cg
+        run: |
+          cd cg
+          bb node-run examples/simple.cg
+          node --experimental-wasm-exnref bin/cg.mjs show-model test/fixtures/op-model.cg
       # npm run dev builds the cg-app part through direnv, which CI does not
       # have.
       - name: Build the extension
@@ -138,6 +141,9 @@ jobs:
       # backend_jvm_test skips when CG_JVM_PORT is not set, so a skip fails
       # the step.
       - name: Test the extension on the backend
+        # bash here runs with pipefail, so a test failure fails the step
+        # through the tee.
+        shell: bash
         run: |
           cd cg-app
           clojure -M:backend --port-file .cg-backend-port > backend.log 2>&1 &
