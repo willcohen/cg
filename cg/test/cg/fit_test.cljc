@@ -38,6 +38,13 @@
 
 (defn- ev [expr] (run/eval-cg (str scene expr ")")))
 
+(deftest a-rectangle-shrinks-in-proportion-under-a-cap
+  (is (= [[20.0 10.0] [10.0 5.0] [16.0 8.0] [8.0 12.5] nil nil]
+         (ev "(mapv #(when % (mapv rnd %))
+                    [(fit/scaled 20.0 10.0 300.0 opts) (fit/scaled 20.0 10.0 50.0 (assoc opts :min-width 1.0 :min-depth 1.0))
+                     (fit/scaled 40.0 10.0 128.0 opts) (fit/scaled 9.0 40.0 100.0 opts)
+                     (fit/scaled 20.0 10.0 0.0 opts) (fit/scaled 20.0 10.0 40.0 opts)])"))))
+
 ;; The block has a jog of 2 in its back wall, shorter than :min-width, so the
 ;; back wall is one face 20 long toward the back line.
 (deftest the-walls-that-face-one-line-are-one-face
@@ -45,6 +52,52 @@
          (ev "(let [block (f/polygon [[15 20] [35 20] [35 48] [25 48] [25 50] [15 50] [15 20]])]
                 (sort (mapv (fn [fc] [(:kind (:edge fc)) (rnd (:len fc)) (rnd (:tmin fc)) (rnd (:depth fc))])
                             (fit/faces block edges 200.0 opts))))"))))
+
+;; Behind the back face of a block 20 by 30 at y 20 to 50, the site is free
+;; out to y 100. The rectangle is 20 wide, and 2 times 20 deep at most, and no
+;; deeper than the block.
+(deftest the-rectangle-on-a-face-is-width-first
+  (is (= [[20.0 30.0 600.0] [20.0 50.0 1000.0]]
+         (ev "(let [block (rect 15 20 20 30)
+                    zone  (geo/difference site block)
+                    fc    (first (filter #(= \"back\" (:kind (:edge %))) (fit/faces block edges 200.0 opts)))
+                    r     (fit/face-rectangle zone (:frame fc) 20.0 (fit/reach-from (:frame fc) site) (:depth fc) opts)]
+                [(mapv rnd [(:w (:shaped r)) (:h (:shaped r)) (:area (:shaped r))])
+                 (mapv rnd [(:w (:zone r)) (:h (:zone r)) (:area (:zone r))])])"))))
+
+;; The rectangle of 20 by 30 is over the cap of 300, so each side shrinks by
+;; the square root of 300 over 600.
+(deftest a-face-fit-shrinks-under-its-cap
+  (is (= [14.14 21.21 300.0]
+         (ev "(let [block (rect 15 20 20 30)
+                    zone  (geo/difference site block)
+                    fc    (first (filter #(= \"back\" (:kind (:edge %))) (fit/faces block edges 200.0 opts)))
+                    c     (fit/face-fit fc zone site 300.0 (fn [_] 0.0) opts)]
+                (mapv rnd [(:w (:fit c)) (:d (:fit c)) (:area (:fit c))]))"))))
+
+;; Along the right face, the wing is on the back half, from the back corner,
+;; and it meets the block on the back face. The side is 15 wide, so the wing
+;; is 15 deep, and 15 long: the half of the face.
+(deftest an-l-joins-a-wing-and-a-block
+  (is (= [true 15.0 15.0]
+         (ev "(let [block (rect 15 20 20 30)
+                    zone  (geo/difference site block)
+                    fcs   (fit/faces block edges 200.0 opts)
+                    back  (fit/face-fit (first (filter #(= \"back\" (:kind (:edge %))) fcs)) zone site 2000.0 (fn [_] 0.0) opts)
+                    right (first (filter #(= \"right\" (:kind (:edge %))) fcs))
+                    l     (fit/l-fit right [back] zone site (line [0 0] [50 0]) 2000.0 opts)]
+                [(some? (:wing-rect (:fit l))) (rnd (:wing-l (:fit l))) (rnd (:wing-d (:fit l)))])"))))
+
+(deftest a-tolerance-is-an-option-in-the-units-of-the-crs
+  (is (= [1.0 0.3 0.3]
+         (ev "[(fit/cell-size 100.0 250000.0) (fit/cell-size 100.0 250000.0 0.3)
+               (fit/cell-size 100.0 250000.0 (:min-cell (assoc fit/tolerance-defaults :min-cell 0.3)))]"))))
+
+(deftest the-open-rectangle-that-a-shape-leaves
+  (is (= [5000.0 2500.0]
+         (ev "(let [fr (grid/frame [0 0] [1 0])]
+                [(rnd (fit/open-area site (rect 0 0 0.5 0.5) fr 250000.0))
+                 (rnd (fit/open-area site (rect 0 0 50 50) fr 250000.0))])"))))
 
 ;; The block covers x 15 to 35. Behind it, from y 20 to the back line, minus
 ;; the block: 20 by 80 less 20 by 30.

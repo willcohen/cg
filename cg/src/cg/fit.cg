@@ -1,14 +1,29 @@
 (ns cg.fit
-  "Shapes on a polygon: the faces of a polygon toward a set of lines, the
-   part of a polygon behind a shape, and the lines and the parts near a
-   line. The coordinates are planar.
+  "Shapes that fit in a polygon under conditions: the faces of a polygon
+   toward a set of lines, the largest rectangle on a face, a rectangle that
+   shrinks under an area cap, an L of two rectangles on two faces, the open
+   rectangle that a shape leaves, the part of a polygon behind a shape,
+   and the lines and the parts near a line. The coordinates are planar, in
+   the units of the CRS.
 
    A face is a run of walls of a polygon that face the same line. Its frame
    (cg.grid/frame) has u along the face and n away from the polygon, at the
-   start of the face and at its point that is farthest out.
+   start of the face and at its point that is farthest out. A rectangle on
+   a face is {:s :t :w :h} in that frame: w along the face and h out from
+   it.
 
-   The options are the same in each fn: :min-width and :merge-angle (see
-   cg.parcel/building-walls).
+   The options are the same in each fn: :min-width, :min-depth,
+   :max-depth-ratio (the largest depth over the width), :wing-length-ratio
+   (the largest wing length over its depth), :merge-angle (see
+   cg.parcel/building-walls) and :max-cells (the most cells of a grid; a
+   larger area gets larger cells).
+
+   The tolerances are options too, in the units of the CRS. Their defaults
+   (tolerance-defaults) suit a CRS in feet: :min-cell (the smallest cell
+   side), :min-recess (the shallowest recess that gets a fill),
+   :min-fill-area and :min-width-change (the smallest fill area and width
+   change that count), :corner-slack and :corner-area-slack (the slack in
+   length and in area at the corner of an L).
 
    A subtraction that throws runs again on the valid forms of its
    geometries (geo/polygonal-difference). When that throws too, minus gives
@@ -22,6 +37,17 @@
 
 (run/load-module "src/cg/parcel.cg")
 (clojure.core/require '[cg.parcel :as parcel])
+
+(def tolerance-defaults
+  "The default of each tolerance option (see the ns), for a CRS in feet."
+  {:min-cell          1.0
+   :min-recess        0.25
+   :min-fill-area     0.01
+   :min-width-change  0.01
+   :corner-slack      1.0
+   :corner-area-slack 1.0})
+
+(defn- tol [opts k] (get opts k (get tolerance-defaults k)))
 
 (defn- xy [p] [(double (nth p 0)) (double (nth p 1))])
 
@@ -52,11 +78,21 @@
         s     (if (= side :in) in (if (= :left in) :right :left))]
     (grid/frame a [(- (first b) (first a)) (- (second b) (second a))] s)))
 
+(defn cell-size
+  "The cell size for a grid over `area`: `min-cell` (the default of
+   :min-cell with no `min-cell`), or larger when the grid has more than
+   `max-cells` cells."
+  ([area max-cells] (cell-size area max-cells (:min-cell tolerance-defaults)))
+  ([area max-cells min-cell]
+   (max min-cell (math/sqrt (/ (max 0.0 area) max-cells)))))
+
 (defn minus
   "`g` minus each geometry of `others` (geo/polygonal-difference), or nil
    when a subtraction fails also on the valid forms."
   [g others]
   (reduce (fn [acc o] (or (geo/polygonal-difference acc o) (reduced nil))) g others))
+
+(defn- area-of [g] (if g (geo/area g) 0.0))
 
 (defn- best-by
   "The item of `xs` whose (f item) is `better?` than that of each other
@@ -78,6 +114,23 @@
    item with a nil (f item) comes last."
   [f xs]
   (best-by > f xs))
+
+(defn scaled
+  "[w d] of a rectangle `w` by `d` with `cap` area or less. Over the cap
+   both sides shrink in proportion. A side under its minimum (:min-width
+   for w, :min-depth for d) stays at the minimum, and the other side takes
+   the rest. nil when the minimums do not fit, or when the cap is 0 or
+   less."
+  [w d cap opts]
+  (let [{:keys [min-depth min-width]} opts
+        k (math/sqrt (/ (max cap 0.0) (* w d)))]
+    (cond
+      (not (pos? cap))      nil
+      (<= (* w d) cap)      [w d]
+      (< (* k d) min-depth) (when (>= (/ cap min-depth) min-width)
+                              [(/ cap min-depth) min-depth])
+      (< (* k w) min-width) [min-width (/ cap min-width)]
+      :else                 [(* k w) (* k d)])))
 
 (defn- facing-line
   "The edge map of `edges`, maps with an :edge line, that a wall faces: the
@@ -175,6 +228,213 @@
             (when-let [fr (face-frame (mapv :pts (:walls r)) polygon)]
               (assoc fr :edge (:edge r))))
           runs)))
+
+(defn- strip-rectangle
+  "The largest rectangle of `zone` on `frame` between s0 and s1 and out to
+   `h`, `min-w` wide or more and :min-depth deep or more, on cells of
+   `cell` (grid/base-rectangle), or nil. The extent goes 1/100 of a cell
+   inside s0 and s1, so that a floor of s/cell cannot fall on the cell to
+   the left."
+  [zone frame cell s0 s1 h min-w opts]
+  (let [eps (* 0.01 cell)]
+    (grid/base-rectangle (grid/grid zone frame cell {:extent [(+ s0 eps) 0.0 (- s1 eps) h]})
+                         {:min-width min-w :min-height (:min-depth opts)})))
+
+(defn reach-from
+  "The farthest that `polygon` goes out from the line of `frame`."
+  [frame polygon]
+  (reduce max 0.0 (map #(second (grid/to-frame frame %))
+                       (geo/coordinates (geo/exterior-ring (geo/envelope polygon))))))
+
+(defn face-rectangle
+  "{:zone :shaped} on the face of `frame`, `len` long, width first. The
+   widest rectangle of `zone` that is :min-depth deep gives the width and
+   the place. :zone is that width out to the free depth, to `tmax`, and
+   :shaped the same, no deeper than `max-depth` and than :max-depth-ratio
+   times the width. nil when no rectangle fits or a cap is under
+   :min-depth."
+  [zone frame len tmax max-depth opts]
+  (let [md   (:min-depth opts)
+        ;; One cell size, so that the second search lines up with the first.
+        cell (cell-size (* len tmax) (:max-cells opts) (tol opts :min-cell))
+        wide (strip-rectangle zone frame cell 0.0 len md (:min-width opts) opts)
+        zr   (when wide (strip-rectangle zone frame cell (:s wide) (+ (:s wide) (:w wide)) tmax (:w wide) opts))
+        cap  (when zr (min max-depth (* (:max-depth-ratio opts) (:w zr))))]
+    (when (and zr (>= cap md))
+      {:zone   zr
+       :shaped (if (> (:h zr) cap) (assoc zr :h cap :area (* (:w zr) cap)) zr)})))
+
+(defn- recess-fill
+  "The part of `zone` between the line of `frame` and a recess of its face
+   `tmin` deep (0 or less), over s to s + `w`: the fill that lets a shape
+   meet the whole face. nil when there is none."
+  [frame tmin zone s w opts]
+  (when (and (< tmin (- (tol opts :min-recess))) (pos? w))
+    ;; The intersection can hold the lines where the band touches the zone,
+    ;; and a union takes polygons only.
+    (let [x (util/try-catch
+             (fn [] (geo/polygonal (geo/intersection (grid/rect->polygon frame {:s s :t tmin :w w :h (- tmin)})
+                                                 zone)))
+             (fn [_] nil))]
+      (when (and x (not (geo/empty? x)) (> (geo/area x) (tol opts :min-fill-area))) x))))
+
+(defn- placed
+  "{:w :d :s :area :rect :shape} of a rectangle `w` by `d` on `frame` from
+   s, with the recess fill of `tmin`."
+  [frame tmin zone s0 w d opts]
+  (let [rect (grid/rect->polygon frame {:s s0 :t 0.0 :w w :h d})
+        x    (recess-fill frame tmin zone s0 w opts)]
+    {:w w :d d :s s0 :area (+ (* w d) (area-of x)) :rect rect :shape (if x (geo/union rect x) rect)}))
+
+(defn open-area
+  "The area of the largest rectangle of `open` minus `shape`, on a grid in
+   the frame `fr`, with the :min-cell of `opts`. nil when the subtraction
+   fails (see minus)."
+  ([open shape fr max-cells] (open-area open shape fr max-cells nil))
+  ([open shape fr max-cells opts]
+   (when-let [g (minus open [shape])]
+     (let [r (grid/largest-rectangle
+              (grid/grid g fr (cell-size (geo/area g) max-cells (tol opts :min-cell))))]
+       (or (:area r) 0.0)))))
+
+(defn face-fit
+  "The fit on the face `face` (faces), or nil: the rectangle of
+   face-rectangle out to the edge of `polygon` and no deeper than the
+   polygon of the face, scaled under `cap`. The recess fill joins it and
+   its area. A fit narrower than the rectangle goes to the end that gives
+   the larger (open-of shape); a nil (open-of shape) comes last. Gives
+   {:face :shaped :rect-area :shape-area :rect-w :rect-d :depth :fit};
+   :fit is nil when no fit is left."
+  [face zone polygon cap open-of opts]
+  (let [{:keys [frame len tmin]} face
+        {zr :zone r :shaped} (face-rectangle zone frame (math/floor len) (reach-from frame polygon)
+                                             (:depth face) opts)]
+    (when r
+      (let [full   (area-of (recess-fill frame tmin zone (:s r) (:w r) opts))
+            [w d]  (scaled (:w r) (:h r) (- cap full) opts)
+            starts (when w (if (< (- (:w r) w) (tol opts :min-width-change)) [(:s r)] [(:s r) (- (+ (:s r) (:w r)) w)]))
+            fit    (when w (max-by #(open-of (:shape %)) (map #(placed frame tmin zone % w d opts) starts)))]
+        {:face       face
+         :shaped     r
+         :rect-area  (+ (:area zr) full)
+         :shape-area (+ (:area r) full)
+         :rect-w     (:w r)
+         :rect-d     (:h r)
+         :depth      (:depth face)
+         :fit        fit}))))
+
+(defn- wing-of
+  "The wing on the face `face`: {:frame :at-end? :back :len :l :d}, a
+   rectangle along the half of the face farther from the line `front`,
+   from that end `back`, as deep as `zone` lets it go to the depth of the
+   polygon, and no longer than :wing-length-ratio times that depth. On a
+   short face the depth keeps the cap of a rectangle, :max-depth-ratio
+   times the length. nil under :min-depth."
+  [face zone polygon front opts]
+  (let [{:keys [frame len]} face
+        ends    [(grid/from-frame frame [0.0 0.0]) (grid/from-frame frame [len 0.0])]
+        at-end? (or (nil? front)
+                    (> (geo/distance (f/point (first (second ends)) (second (second ends))) front)
+                       (geo/distance (f/point (first (first ends)) (second (first ends))) front)))
+        half    (/ len 2.0)
+        tmax    (min (:depth face) (reach-from frame polygon))
+        cell    (cell-size (* half tmax) (:max-cells opts) (tol opts :min-cell))
+        s0      (if at-end? (- len half) 0.0)
+        r       (strip-rectangle zone frame cell s0 (+ s0 half) tmax (- half (* 2.0 cell)) opts)
+        md      (:min-depth opts)]
+    (when (and r (>= (:h r) md))
+      (let [l (min (* (:wing-length-ratio opts) (:h r)) (:w r))]
+        {:frame   frame
+         :at-end? at-end?
+         :back    (if at-end? (second ends) (first ends))
+         :len     len
+         :d       (min (:h r) (* (:max-depth-ratio opts) l))
+         :l       l}))))
+
+(defn- corner-block
+  "The block of `blocks` (results of face-fit with a :shaped rectangle)
+   nearest the point `back`, the corner of a wing `d` deep, or nil:
+   {:block :frame :rect :low? :span-s :span-w}. The block is held at the
+   end nearest the wing (:low? for its start), and it takes the corner when
+   that end is within the wing depth of it and the corner is free in
+   `zone`. The span is the block with the corner."
+  [blocks back d zone opts]
+  (let [bp (f/point (first back) (second back))]
+    (when-let [rc (min-by #(geo/distance bp (grid/rect->polygon (:frame (:face %)) (:shaped %)))
+                          (filter :shaped blocks))]
+      (let [rf    (:frame (:face rc))
+            r     (:shaped rc)
+            dist  (fn [x] (let [[px py] (grid/from-frame rf [x 0.0])] (geo/distance bp (f/point px py))))
+            low?  (<= (dist (:s r)) (dist (+ (:s r) (:w r))))
+            free? (fn [g] (< (geo/area (geo/difference g zone)) (tol opts :corner-area-slack)))
+            cw    (if (and (<= (dist (if low? (:s r) (+ (:s r) (:w r)))) (+ d (tol opts :corner-slack)))
+                           (free? (grid/rect->polygon rf {:s (if low? (- (:s r) d) (+ (:s r) (:w r)))
+                                                          :t 0.0 :w d :h (:h r)})))
+                    d 0.0)]
+        {:block  rc
+         :frame  rf
+         :rect   r
+         :low?   low?
+         :span-s (if low? (- (:s r) cw) (:s r))
+         :span-w (+ (:w r) cw)}))))
+
+(defn- shortened-wing
+  "[length depth] of a wing `d` deep with `budget` area or less: shorter
+   at its depth while the depth is no more than :max-depth-ratio times the
+   length, else shorter and shallower at that ratio. nil when the length
+   is under :min-depth or the budget is 0 or less."
+  [budget d opts]
+  (let [md    (:min-depth opts)
+        ratio (:max-depth-ratio opts)]
+    (when (pos? budget)
+      (let [wl (/ budget d) w2 (math/sqrt (/ budget ratio))]
+        (cond (>= (* ratio wl) d) (when (>= wl md) [wl d])
+              (>= w2 md)          [w2 (* ratio w2)])))))
+
+(defn l-fit
+  "The L on the face `face`: the wing of the half of the face farther from
+   the line `front`, and the block of `blocks` (results of face-fit) nearest
+   that corner, widened over the wing so that the two meet. Under `cap` the
+   wing shortens first, to :min-depth long, then the block shrinks in
+   proportion (scaled), held at the corner. With no block the wing stands
+   alone, and it scales as a rectangle. A shorter wing keeps its depth to
+   :max-depth-ratio times its length. nil when the wing or the cap is too
+   small. Gives the keys of face-fit, with :fit {:w :d :area :shape :rect
+   :wing-rect :wing-l :wing-d}."
+  [face blocks zone polygon front cap opts]
+  (when-let [{wf :frame :keys [at-end? back len d l]} (wing-of face zone polygon front opts)]
+    (let [md     (:min-depth opts)
+          {rc :block rf :frame r :rect :keys [low? span-s span-w]} (corner-block blocks back d zone opts)
+          ;; The recess fill is over the part of the block that is on the face.
+          fill   (fn [x w] (let [a (max x (:s r)) b (min (+ x w) (+ (:s r) (:w r)))]
+                             (recess-fill rf (:tmin (:face rc)) zone a (- b a) opts)))
+          block  (when rc (+ (* span-w (:h r)) (area-of (fill span-s span-w))))
+          full   (+ (or block 0.0) (* l d))
+          [wl wd bw bd] (cond
+                          (<= full cap) [l d span-w (:h r)]
+                          (nil? rc)     (into (vec (scaled l d cap opts)) [nil nil])
+                          :else
+                          (if-let [[a b] (shortened-wing (- cap block) d opts)]
+                            [a b span-w (:h r)]
+                            (let [wd (min d (* (:max-depth-ratio opts) md))
+                                  [w2 d2] (scaled span-w (:h r)
+                                                  (- cap (* md wd) (area-of (fill span-s span-w)))
+                                                  opts)]
+                              [md wd w2 d2])))]
+      (when (and wl (>= wl md) (or (nil? rc) bd))
+        (let [bs    (when rc (if low? span-s (- (+ span-s span-w) bw)))
+              wing  (grid/rect->polygon wf {:s (if at-end? (- len wl) 0.0) :t 0.0 :w wl :h wd})
+              rect  (when rc (grid/rect->polygon rf {:s bs :t 0.0 :w bw :h bd}))
+              x     (when rc (fill bs bw))
+              shape (geo/union (cond-> [wing] rect (conj rect) x (conj x)))]
+          {:face       face
+           :rect-area  full
+           :shape-area full
+           :rect-w     (or span-w wl)
+           :rect-d     (if rc (:h r) d)
+           :depth      (:depth (if rc (:face rc) face))
+           :fit        {:w (or bw wl) :d (or bd wd) :area (geo/area shape) :shape shape
+                        :rect (or rect wing) :wing-rect (when rect wing) :wing-l wl :wing-d wd}})))))
 
 (defn hidden-zone
   "The part of `polygon` straight behind `shape` as a person on the line
