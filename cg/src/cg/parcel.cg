@@ -541,7 +541,7 @@
 ;;   :pointed-rear-step, :pointed-rear-max
 ;;                                     the step and the depth of the imaginary
 ;;                                     rear probe of a pointed lot
-;; Four keys are optional:
+;; Five keys are optional:
 ;;   :min-share-on-lot                 a building that is not the main
 ;;                                     building counts toward the coverage
 ;;                                     and the accessory area only when this
@@ -550,6 +550,13 @@
 ;;   :sliver-max-width                 with :min-share-on-lot, a building
 ;;                                     under that share still counts when its
 ;;                                     part on the lot is wider than this
+;;   :non-parallel-wall-share          the setback of an edge obeys the wall
+;;                                     rule of wall-setbacks with this share.
+;;                                     Without the key, the setback is the
+;;                                     distance to the main building. With
+;;                                     it, :wall-merge-angle-deg and
+;;                                     :parallel-wall-tolerance-deg are
+;;                                     required
 ;;   :coverage-exempt-structure        without the key, each building counts
 ;;                                     toward the building coverage. With a
 ;;                                     map, a small, detached, one-story
@@ -1410,11 +1417,121 @@
   (let [[p1 p2] (geo/nearest-points edge building)]
     (f/linestring [p1 p2])))
 
-(defn compute-setback
-  "Give the distance from a parcel edge to a building polygon, in the units
-   of the geometry."
-  [edge building]
-  (geo/distance edge building))
+(defn- point-segment-distance
+  [[px py] [ax ay] [bx by]]
+  (let [dx (- bx ax) dy (- by ay)
+        len2 (+ (* dx dx) (* dy dy))
+        t (if (pos? len2)
+            (max 0.0 (min 1.0 (/ (+ (* (- px ax) dx) (* (- py ay) dy)) len2)))
+            0.0)
+        qx (- px (+ ax (* t dx))) qy (- py (+ ay (* t dy)))]
+    (math/sqrt (+ (* qx qx) (* qy qy)))))
+
+(defn- point-line-distance
+  "The distance from the point `p` to the polyline `coords`."
+  [p coords]
+  (reduce min (map (fn [i] (point-segment-distance p (nth coords i) (nth coords (inc i))))
+                   (range (dec (count coords))))))
+
+(defn- ring-walls
+  "The walls of the closed ring `coords`: runs of segments, each a vector
+   of points. A wall turns by `max-angle` degrees or less at each inner
+   point."
+  [coords max-angle]
+  (let [pts (vec (butlast coords))
+        n   (count pts)
+        turn (fn [i]
+               (let [[ax ay] (nth pts (mod (+ i n -1) n))
+                     [bx by] (nth pts i)
+                     [cx cy] (nth pts (mod (inc i) n))]
+                 (vec-angle-deg [(- bx ax) (- by ay)] [(- cx bx) (- cy by)])))
+        corners (filterv #(> (turn %) max-angle) (range n))
+        k (count corners)]
+    (cond
+      (< n 3) []
+      (zero? k) [(conj pts (first pts))]
+      :else
+      (mapv (fn [j]
+              (let [s (nth corners j)
+                    e (nth corners (mod (inc j) k))
+                    e (if (<= e s) (+ e n) e)]
+                (mapv #(nth pts (mod % n)) (range s (inc e)))))
+            (range k)))))
+
+(defn building-walls
+  "The walls of the polygon or multipolygon `building`: see ring-walls.
+   The holes have no walls on a lot line."
+  [building max-angle]
+  (into [] (mapcat (fn [p] (ring-walls (geo/coordinates (geo/exterior-ring p)) max-angle)))
+        (geo/polygons building)))
+
+;; The distance along a wall is not linear where the nearest point of `line`
+;; is an end of a segment or past a bend, therefore 16 points on each
+;; segment give an approximate average.
+(defn- wall-average-distance
+  "The average distance from the points of `wall` to the polyline `line`,
+   weighted by length."
+  [wall line]
+  (let [n 16
+        parts (map (fn [i]
+                     (let [[ax ay] (nth wall i)
+                           [bx by] (nth wall (inc i))
+                           len (math/sqrt (+ (* (- bx ax) (- bx ax)) (* (- by ay) (- by ay))))
+                           ds  (mapv (fn [j] (let [t (/ j n)]
+                                               (point-line-distance [(+ ax (* t (- bx ax)))
+                                                                     (+ ay (* t (- by ay)))]
+                                                                    line)))
+                                     (range (inc n)))]
+                       [(* (/ len n) (- (reduce + ds) (/ (+ (first ds) (peek ds)) 2.0))) len]))
+                   (range (dec (count wall))))
+        total (reduce + (map second parts))]
+    (if (pos? total)
+      (/ (reduce + (map first parts)) total)
+      (point-line-distance (first wall) line))))
+
+(defn- chord-angle
+  "The angle in degrees, 0 to 90, between the chords (first point to last
+   point) of the polylines `a` and `b`."
+  [a b]
+  (let [dir (fn [cs] (let [[x0 y0] (first cs) [x1 y1] (last cs)] [(- x1 x0) (- y1 y0)]))
+        deg (vec-angle-deg (dir a) (dir b))]
+    (if (> deg 90.0) (- 180.0 deg) deg)))
+
+(defn- index-of-min
+  "The index of the smallest number of `xs`, the first one on a tie."
+  [xs]
+  (reduce (fn [best i] (if (< (nth xs i) (nth xs best)) i best)) 0 (range 1 (count xs))))
+
+(defn wall-setbacks
+  "The setback of each edge map of `edges` from `building`, under a rule for
+   buildings not parallel to their lot lines. A wall meets the
+   yard of its nearest lot line when its average distance is the yard or
+   more and its minimum distance is `share` of the yard or more. Because of
+   that rule, a wall gives min(average, minimum / share) to its nearest
+   edge: the edge at the smallest average distance. A perpendicular wall
+   has a small minimum distance to a line that it does not face, and its
+   average is large. A wall within `parallel-tol` degrees of parallel to
+   its nearest edge gives its minimum distance: a rule rarely gives a
+   tolerance, and a footprint or a lot line is rarely exact. An edge with
+   no wall gives its distance to the building. See ring-walls for
+   `merge-angle`."
+  [edges building share merge-angle parallel-tol]
+  (let [walls   (building-walls building merge-angle)
+        lines   (mapv #(geo/coordinates (:edge %)) edges)
+        avgs    (mapv (fn [w] (mapv #(wall-average-distance w %) lines)) walls)
+        nearest (mapv index-of-min avgs)]
+    (vec (map-indexed
+          (fn [j e]
+            (let [facing (filterv #(= j (nth nearest %)) (range (count walls)))]
+              (if (seq facing)
+                (reduce min (map (fn [w]
+                                   (let [d (geo/distance (f/linestring (nth walls w)) (:edge e))]
+                                     (if (<= (chord-angle (nth walls w) (nth lines j)) parallel-tol)
+                                       d
+                                       (min (nth (nth avgs w) j) (/ d share)))))
+                                 facing))
+                (geo/distance (:edge e) building))))
+          edges))))
 
 ;; The buffers keep their round ends. On a convex lot, the result is equal
 ;; to the inward offset with sharp corners. On a lot that is not convex,
@@ -1762,6 +1879,32 @@
                                       [x y]))
                             scored)))
 
+(defn- edge-setbacks
+  "`typed-edges`, each with :setback and :distance from the building
+   geometry `mbg` when `buildings?`: nil without a building. The distance
+   is the nearest one. The setback is the distance, or the rule of
+   wall-setbacks with :non-parallel-wall-share of `thresholds`."
+  [typed-edges mbg buildings? thresholds]
+  (let [share     (get thresholds :non-parallel-wall-share)
+        distances (when mbg (mapv #(geo/distance (:edge %) mbg) typed-edges))
+        setbacks  (when mbg
+                    (if share
+                      (wall-setbacks typed-edges mbg share
+                                     (threshold thresholds :wall-merge-angle-deg)
+                                     (threshold thresholds :parallel-wall-tolerance-deg))
+                      distances))]
+    (vec (map-indexed
+          (fn [i edge-info]
+            (-> edge-info
+                (cond-> buildings?
+                  (assoc :setback (when mbg (nth setbacks i))
+                         :distance (when mbg (nth distances i))))
+                ;; A lot edge has no :right-of-way-width. The assoc adds the
+                ;; key with nil, because the debug edges layer needs the
+                ;; column also when no edge abuts a street.
+                (assoc :right-of-way-width (:right-of-way-width edge-info))))
+          typed-edges))))
+
 (defn ^:op analyze-parcel
   {:row-reads #{:geometry}
    :row-writes #{:parcel-id :edges :edge-method :street-edge-count :lot-edge-count
@@ -1790,22 +1933,14 @@
                                             (assoc opts :main-building main-building))
         typed-edges (:edges edge-analysis)
 
-        edges-with-setbacks
-        (if buildings-ds
-          (mapv (fn [edge-info]
-                  (let [setback (when main-building
-                                  (compute-setback (:edge edge-info)
-                                                   (:geometry main-building)))]
-                    (assoc edge-info
-                           :setback            setback
-                           :right-of-way-width (:right-of-way-width edge-info))))
-                typed-edges)
-          (mapv (fn [edge-info]
-                  (assoc edge-info :right-of-way-width (:right-of-way-width edge-info)))
-                typed-edges))
+        edges-with-setbacks (edge-setbacks typed-edges (:geometry main-building)
+                                           (some? buildings-ds) (:thresholds opts))
 
+        ;; The envelope is the area past the building. Because of that, it
+        ;; uses the nearest distance, which the wall rule does not change.
         envelope (when buildings-ds
-                   (compute-envelope geom edges-with-setbacks))
+                   (compute-envelope geom (mapv #(assoc % :setback (:distance %))
+                                                edges-with-setbacks)))
 
         base-metrics (compute-metrics geom envelope edges-with-setbacks)
         counts? (fn [s] (on-lot? s main-building (:thresholds opts)))
@@ -2182,6 +2317,7 @@
      "category"  (name (:edge-type em))
      "parcel-id" (:parcel-id row)
      "setback"   (:setback em)
+     "distance"  (:distance em)
      "label"     (setback-label (:setback em) length)}))
 
 ;; The layers stay in the CRS of the analyzed rows. The CRS tag makes

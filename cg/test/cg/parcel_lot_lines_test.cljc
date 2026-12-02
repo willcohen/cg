@@ -30,7 +30,8 @@
     :pointed-rear-step 0.5 :pointed-rear-max 500 :fallback-rear false}")
 
 (def ^:private scene
-  (str "(require '[cg.parcel :as parcel] '[cg.feature :as f] '[cg.geo :as geo])
+  (str "(require '[cg.parcel :as parcel] '[cg.feature :as f] '[cg.geo :as geo]
+                 '[cg.math :as math])
         (let [base     " base-thresholds "
               edge     (fn [coords abutting width]
                          {:edge (f/linestring coords) :abutting abutting
@@ -68,6 +69,26 @@
                            :mid-block (dissoc base :fallback-rear) nil)
                     rears (filterv #(= :rear (:edge-type %)) typed)]
                 [(count rears) (:rear-source (first rears))])"))))
+
+;; The lot is 50 by 100, with the front at y 0. The rear wall of the building
+;; is at an angle to the rear line, and each other wall is parallel to a
+;; lot line. The order of the result is front, right, rear, left.
+(def ^:private wall-setbacks
+  "(fn [rear-y]
+     (mapv #(/ (math/round (* 1000.0 %)) 1000.0)
+           (parcel/wall-setbacks
+            [{:edge (f/linestring [[0 0] [50 0]])} {:edge (f/linestring [[50 0] [50 100]])}
+             {:edge (f/linestring [[50 100] [0 100]])} {:edge (f/linestring [[0 100] [0 0]])}]
+            (f/polygon [[15 60] [35 60] [35 92] [15 rear-y] [15 60]])
+            0.75 5.0 5.0)))")
+
+(deftest an-angled-wall-meets-the-yard-by-its-average-and-three-quarters
+  (is (= [60.0 15.0 9.0 15.0] (ev (str "(" wall-setbacks " 90)")))
+      "8 to 10 ft from the rear: the average of 9 ft")
+  (is (= [60.0 15.0 10.667 15.0] (ev (str "(" wall-setbacks " 86)")))
+      "8 to 14 ft: the average is 11 ft, and 8 ft is 3/4 of 10.667 ft")
+  (is (= [60.0 15.0 8.0 15.0] (ev (str "(" wall-setbacks " 91)")))
+      "8 to 9 ft is 2.9 degrees from parallel, under the tolerance of 5"))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))
