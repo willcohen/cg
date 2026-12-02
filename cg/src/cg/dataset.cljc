@@ -2062,6 +2062,23 @@
   [xs]
   (reduce xs :median))
 
+(defn quantile
+  "The `q` quantile (0 to 1) of the numbers `xs`, or nil when there is
+   none. It interpolates linearly between the two values of the nearest
+   ranks, as type 7 of R and the default of NumPy do: the position in the
+   sorted values is q times (count - 1). The 0.5 quantile is the median."
+  [xs q]
+  (when-not (and (number? q) (<= 0 q 1))
+    (throw (ex-info "quantile: q must be a number from 0 to 1" {:q q})))
+  (let [v (vec (sort xs))
+        n (count v)]
+    (when (pos? n)
+      (let [h  (* (dec n) q)
+            lo (long (Math/floor h))
+            hi (min (dec n) (inc lo))
+            a  (nth v lo)]
+        (+ a (* (- h lo) (- (nth v hi) a)))))))
+
 (def ^:private stat-keys [:median :mean :min :max])
 
 (defn- value-stats

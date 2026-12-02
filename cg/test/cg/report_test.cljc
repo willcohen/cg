@@ -97,6 +97,21 @@
   (is (= 2.5 (ds/median [4.0 1.0 2.0 3.0])))
   (is (nil? (ds/median []))))
 
+;; In [1 2 4 8] the position is q times 3: 0.25 is at 0.75, between 1 and
+;; 2, and 0.75 is at 2.25, between 4 and 8.
+(deftest quantile-interpolates-between-the-nearest-ranks
+  (let [xs [8 1 4 2]]
+    (is (== 1 (ds/quantile xs 0)))
+    (is (== 3.0 (ds/quantile xs 0.5)))
+    (is (== (ds/median xs) (ds/quantile xs 0.5)))
+    (is (== 1.75 (ds/quantile xs 0.25)))
+    (is (== 5.0 (ds/quantile xs 0.75)))
+    (is (== 8 (ds/quantile xs 1)))
+    (is (== 5 (ds/quantile [5] 0.9)))
+    (is (nil? (ds/quantile [] 0.5)))
+    (is (= :threw (try (ds/quantile xs 1.5) :no
+                       (catch #?(:clj Exception :cljs :default) _ :threw))))))
+
 (def ^:private stats-spec
   {:value :units
    :scope :d :scopes [:rs-2 :rs-3]
