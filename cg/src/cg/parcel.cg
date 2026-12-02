@@ -541,7 +541,15 @@
 ;;   :pointed-rear-step, :pointed-rear-max
 ;;                                     the step and the depth of the imaginary
 ;;                                     rear probe of a pointed lot
-;; One key is optional:
+;; Three keys are optional:
+;;   :min-share-on-lot                 a building that is not the main
+;;                                     building counts toward the coverage
+;;                                     and the accessory area only when this
+;;                                     share of its footprint is on the lot.
+;;                                     Without the key, each building counts
+;;   :sliver-max-width                 with :min-share-on-lot, a building
+;;                                     under that share still counts when its
+;;                                     part on the lot is wider than this
 ;;   :coverage-exempt-structure        without the key, each building counts
 ;;                                     toward the building coverage. With a
 ;;                                     map, a small, detached, one-story
@@ -1551,6 +1559,19 @@
          (or (not (number? height)) (<= height (:max-height limits))))
        (detached? building (:buildings limits) (:tolerance limits))))
 
+(defn- on-lot?
+  "True when the scored building `s` counts toward its lot: see
+   :min-share-on-lot and :sliver-max-width."
+  [s main-building thresholds]
+  (let [min-share (get thresholds :min-share-on-lot)
+        max-width (get thresholds :sliver-max-width)]
+    (or (nil? min-share)
+        (identical? (:building s) main-building)
+        (>= (:area s) (* min-share (geo/area (:geometry (:building s)))))
+        ;; This inward buffer removes a part that is not wider than max-width.
+        (and (some? max-width)
+             (not (geo/empty? (geo/buffer (:clipped s) (- (/ max-width 2.0)))))))))
+
 (defn split-coverage-buildings
   "Give {:counted :excluded} of the scored buildings of a lot. Each building
    counts when the thresholds have no :coverage-exempt-structure."
@@ -1602,7 +1623,8 @@
    :row-writes #{:parcel-id :edges :edge-method :street-edge-count :lot-edge-count
                  :lot-type :corner? :through? :frontage-count
                  :envelope :metrics :buildings-analyzed?
-                 :main-building :main-building-footprint-area :main-building-height}
+                 :main-building :main-building-footprint-area :main-building-height
+                 :accessory-building-footprint-area}
    :outputs {:result {:type :map}}}
   [^:row ^{:type :map} parcel-row
    ^{:type :dataset} parcels-ds
@@ -1642,17 +1664,23 @@
                    (compute-envelope geom edges-with-setbacks))
 
         base-metrics (compute-metrics geom envelope edges-with-setbacks)
-        ;; :building-coverage-ratio is nil only when there is no building
-        ;; layer. A lot with no building gives 0.
-        coverage (split-coverage-buildings scored-buildings main-building parcel-row opts)
+        counts? (fn [s] (on-lot? s main-building (:thresholds opts)))
+        ;; The split sees each building: a shed that touches the building of
+        ;; a neighbor is not detached, also when that building does not count.
+        split (split-coverage-buildings scored-buildings main-building parcel-row opts)
+        coverage {:counted  (filterv counts? (:counted split))
+                  :excluded (filterv counts? (:excluded split))}
         building-plate-area (reduce + 0.0 (map :area (:counted coverage)))
         lot-area (:lot-area base-metrics)
+        ;; :building-coverage-ratio is nil only when there is no building
+        ;; layer. A lot with no building gives 0.
         building-coverage-ratio (when (and buildings-ds
                                            (number? lot-area)
                                            (> lot-area 0))
                                   (/ building-plate-area lot-area))
         ;; The excluded area is the part on the lot, therefore it and
-        ;; :building-coverage-area sum to the area of all the buildings.
+        ;; :building-coverage-area sum to the area of each building that
+        ;; counts.
         metrics (assoc base-metrics
                        :building-coverage-area building-plate-area
                        :building-coverage-ratio building-coverage-ratio
@@ -1665,6 +1693,13 @@
         r (reduce-kv assoc! parcel-row edge-analysis)
         mb-area (when main-building
                   (geo/area (:geometry main-building)))
+        ;; The part on the lot, unlike mb-area. An exempt structure counts.
+        accessory-area (when buildings-ds
+                         (->> scored-buildings
+                              (remove #(identical? (:building %) main-building))
+                              (filter counts?)
+                              (map :area)
+                              (reduce + 0.0)))
         height-fn (get opts :building-height-fn default-building-height)
         mb-height (when main-building (height-fn main-building))]
     (assoc! r
@@ -1674,6 +1709,7 @@
             :main-building main-building
             :main-building-footprint-area mb-area
             :main-building-height mb-height
+            :accessory-building-footprint-area accessory-area
             :buildings-analyzed? (some? buildings-ds))))
 
 (defn flatten-row

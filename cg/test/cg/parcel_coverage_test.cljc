@@ -40,9 +40,12 @@
     :split-min-coarse 6.0 :pointed-rear-step 0.5 :pointed-rear-max 500}")
 
 ;; The shed is 10 by 12 (120), the big shed 12 by 15 (180), the garage 20
-;; by 20 (400) and the house 30 by 40 (1,200). `coverage` gives the counted
-;; area, the count of the excluded structures and their area. The first
-;; building is the main building.
+;; by 20 (400) and the house 30 by 40 (1,200). The house of the neighbor
+;; has a strip 0.5 wide on the lot, 10 of its 600, and the shed of the
+;; neighbor a strip 2 wide, 24 of its 120. The shared garage has a part 6 wide
+;; on the lot, 120 of its 400.
+;; `coverage` gives the counted area, the count of the excluded structures and
+;; their area. The first building is the main building.
 (def ^:private scene
   (str "(require '[cg.parcel :as parcel] '[cg.feature :as f] '[cg.geo :as geo]
                  '[cg.dataset :as ds] '[cg.util :as util])
@@ -54,6 +57,9 @@
               big-shed  {:geometry (rect 5 60 12 15) :building-height 10.0}
               garage    {:geometry (rect 25 70 20 20) :building-height 12.0}
               all       [house shed big-shed garage]
+              neighbor  {:geometry (rect 49.5 55 30 20) :building-height 25.0}
+              neighbor-shed {:geometry (rect 48 80 10 12) :building-height 9.0}
+              shared-garage {:geometry (rect 44 60 20 20) :building-height 12.0}
               carve-out {:max-area 120.0 :small-dwelling-max-area 200.0
                          :small-dwelling-max-units 2 :max-height 15.0}
               base      " base-thresholds "
@@ -61,6 +67,8 @@
               plain     {:schema schema :thresholds base}
               opts      {:schema schema
                          :thresholds (assoc base :coverage-exempt-structure carve-out)}
+              shared    (assoc-in opts [:thresholds :min-share-on-lot] 0.5)
+              sliver    (assoc-in shared [:thresholds :sliver-max-width] 3.0)
               scored    (fn [b] {:building b
                                  :area (geo/area (geo/intersection lot (:geometry b)))})
               coverage  (fn [row buildings opts]
@@ -69,19 +77,25 @@
                             [(reduce + 0.0 (map :area (:counted out)))
                              (count (:excluded out))
                              (reduce + 0.0 (map :area (:excluded out)))]))
+              ;; nil `buildings` is a run with no building layer.
+              analyzed-row (fn [row buildings opts]
+                             (let [lot-row (assoc row :geometry lot :id \"lot-1\")]
+                               (persistent!
+                                (parcel/analyze-parcel
+                                 (transient lot-row)
+                                 (ds/add-spatial-index (ds/->dataset [lot-row]))
+                                 (when buildings
+                                   (ds/add-spatial-index (ds/->dataset buildings)))
+                                 opts))))
               analyzed  (fn [row buildings opts]
-                          (let [lot-row (assoc row :geometry lot :id \"lot-1\")
-                                m (:metrics
-                                   (persistent!
-                                    (parcel/analyze-parcel
-                                     (transient lot-row)
-                                     (ds/add-spatial-index (ds/->dataset [lot-row]))
-                                     (ds/add-spatial-index (ds/->dataset buildings))
-                                     opts)))]
+                          (let [m (:metrics (analyzed-row row buildings opts))]
                             [(:building-coverage-area m)
                              (:building-coverage-ratio m)
                              (:building-coverage-excluded-count m)
-                             (:building-coverage-excluded-area m)]))]
+                             (:building-coverage-excluded-area m)]))
+              accessory (fn [row buildings opts]
+                          (:accessory-building-footprint-area
+                           (analyzed-row row buildings opts)))]
           "))
 
 (defn- ev-value [expr]
@@ -173,6 +187,53 @@
     (is (= [1780.0 0.356 1 120.0] (ev "(analyzed {:UNITS 3.0 :COM 0} all opts)"))))
   (testing "thresholds without the key"
     (is (= [1900.0 0.38 0 0.0] (ev "(analyzed {:UNITS 1.0 :COM 0} all plain)")))))
+
+;; The two sheds and the garage: 120 + 180 + 400.
+(deftest analyze-parcel-gives-the-area-of-the-accessory-buildings
+  (testing "each building that is not the main building, also an exempt shed"
+    (is (= 700.0 (ev-value "(accessory {:UNITS 1.0 :COM 0} all opts)")))
+    (is (= 700.0 (ev-value "(accessory {:UNITS 1.0 :COM 0} all plain)"))))
+  (testing "a lot with only the main building"
+    (is (= 0.0 (ev-value "(accessory {:UNITS 1.0} [house] opts)"))))
+  (testing "a shed across the lot line: the part on the lot"
+    (is (= 60.0 (ev-value "(accessory {:UNITS 1.0}
+                           [house {:geometry (rect 45 80 10 12) :building-height 9.0}]
+                           opts)"))))
+  (testing "no building layer"
+    (is (nil? (ev-value "(accessory {:UNITS 1.0} nil opts)")))))
+
+(deftest a-building-mostly-off-the-lot-does-not-count
+  (testing "without :min-share-on-lot, each part on the lot counts"
+    (is (= [1210.0 0.242 1 24.0]
+           (ev "(analyzed {:UNITS 1.0} [house neighbor neighbor-shed] opts)")))
+    (is (= 34.0 (ev-value "(accessory {:UNITS 1.0} [house neighbor neighbor-shed] opts)"))))
+  (testing "with 0.5, the house and the shed of the neighbor do not count"
+    (is (= [1200.0 0.24 0 0.0]
+           (ev "(analyzed {:UNITS 1.0} [house neighbor neighbor-shed] shared)")))
+    (is (= 0.0 (ev-value "(accessory {:UNITS 1.0} [house neighbor neighbor-shed] shared)"))))
+  (testing "a building with half of its footprint on the lot counts"
+    (is (= 60.0 (ev-value "(accessory {:UNITS 1.0}
+                                      [house {:geometry (rect 45 80 10 12) :building-height 9.0}]
+                                      shared)"))))
+  (testing "the lot keeps the buildings that are on it"
+    (is (= [1600.0 0.32 2 300.0] (ev "(analyzed {:UNITS 1.0 :COM 0} all shared)")))
+    (is (= 700.0 (ev-value "(accessory {:UNITS 1.0 :COM 0} all shared)"))))
+  (testing "the main building counts at each share"
+    (is (= [10.0 0.002 0 0.0] (ev "(analyzed {:UNITS 1.0} [neighbor] shared)")))))
+
+(deftest a-wide-part-of-a-shared-building-counts
+  (testing "without :sliver-max-width, the shared garage does not count"
+    (is (= [1200.0 0.24 0 0.0] (ev "(analyzed {:UNITS 1.0} [house shared-garage] shared)")))
+    (is (= 0.0 (ev-value "(accessory {:UNITS 1.0} [house shared-garage] shared)"))))
+  (testing "with 3, its part 6 wide counts"
+    (is (= [1320.0 0.264 0 0.0] (ev "(analyzed {:UNITS 1.0} [house shared-garage] sliver)")))
+    (is (= 120.0 (ev-value "(accessory {:UNITS 1.0} [house shared-garage] sliver)"))))
+  (testing "a strip 0.5 or 2 wide does not count"
+    (is (= [1200.0 0.24 0 0.0]
+           (ev "(analyzed {:UNITS 1.0} [house neighbor neighbor-shed] sliver)")))
+    (is (= 0.0 (ev-value "(accessory {:UNITS 1.0} [house neighbor neighbor-shed] sliver)"))))
+  (testing "the lot keeps the buildings that are on it"
+    (is (= [1600.0 0.32 2 300.0] (ev "(analyzed {:UNITS 1.0 :COM 0} all sliver)")))))
 
 (deftest flatten-row-gives-the-excluded-columns
   (is (= [2 300.0]
