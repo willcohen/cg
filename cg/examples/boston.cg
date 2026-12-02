@@ -78,8 +78,46 @@
    :version "2026-10-02"
    :cache-dir cache-dir})
 
+;; The street segments of SAM, the address system of the city, in EPSG:2249.
+(def streets-spec
+  {:url "https://gisportal.boston.gov/arcgis/rest/services/SAM/Live_SAM_Address/FeatureServer/3"
+   :opts {:out-fields "pre_dir,st_name,st_type,suf_dir" :result-record-count 2000}
+   :version "2026-12-01"
+   :cache-dir cache-dir})
+
 (def layer-versions
-  [(:version zoning-spec) (:version parcels-spec) (:version buildings-spec)])
+  [(:version zoning-spec) (:version parcels-spec) (:version buildings-spec)
+   (:version streets-spec)])
+
+;; The parcels write a street type in two letters, and SAM writes the postal
+;; form. The values come from the suffix crosswalk of SAM
+;; (Live_SAM_Address/FeatureServer/7, po_standard to suffix_2char) for each
+;; st_type of the segments on 2026-12-01.
+(def sam-street-type->parcel
+  {"ALY" "AL" "AVE" "AV" "BCH" "BC" "BLVD" "BL" "BRG" "BR" "CIR" "CI" "CIRT" "CC"
+   "CRES" "CR" "CSWY" "CS" "CT" "CT" "CTR" "CT" "DM" "DM" "DR" "DR" "DRWY" "DW"
+   "EXT" "XT" "GDN" "GD" "GDNS" "GS" "GRN" "GR" "HWY" "HW" "LN" "LN" "MALL" "MA"
+   "PARK" "PK" "PATH" "PA" "PKWY" "PW" "PL" "PL" "PLZ" "PZ" "PSGE" "PS" "RD" "RD"
+   "ROW" "RO" "SQ" "SQ" "ST" "ST" "TER" "TE" "TERS" "TS" "TPKE" "TP" "VW" "VW"
+   "WAY" "WY" "WHRF" "WH" "XWY" "CW"})
+
+(defn sam-street-name
+  "The street name of the SAM segment `row` in the form of the ST_NAME of
+   the parcels, for example \"CROMWELL RD\"."
+  [row]
+  (let [t (when (string? (:st_type row)) (str/upper-case (:st_type row)))]
+    (str/join " " (filter #(and (string? %) (not (str/blank? %)))
+                          [(:pre_dir row) (:st_name row) (get sam-street-type->parcel t t)
+                           (:suf_dir row)]))))
+
+(defn ^:async streets-layer!
+  "The street lines of `spec` in the analysis CRS, each with a :street-name."
+  [spec]
+  (let [raw (columns/keywordize-cols (await (ds/ensure-dataset spec)))
+        out (await (layer/reproject-to analysis-crs raw {}))]
+    (layer/ensure-indexed
+     (ds/->dataset (mapv (fn [r] {:geometry (:geometry r) :street-name (sam-street-name r)})
+                         (ds/rows out :as-maps))))))
 
 ;; EPSG:2249 is in US survey feet.
 (def boston-units
@@ -90,7 +128,8 @@
    :required-id-keys     [:MAP_PAR_ID]
    :gross-area-col       :SUM_GROSS_AREA
    :units-col            :EXIST_Total_Res_Units
-   :commercial-units-col :COM_UNITS})
+   :commercial-units-col :COM_UNITS
+   :address-street-col   :ST_NAME})
 
 ;; Reads a subdistrict code of the zoning layer, of the form YF-Z000, into
 ;; :max-unit-count (Y) and :min-lot-size (Z000).
@@ -194,7 +233,10 @@
    :pointed-lot-max-angle-deg        80.0
    :pointed-lot-min-rear-length      10.0
    :construct-imaginary-rear?        true
-   :primary-front-selector           :most-building-frontage
+   ;; Article 2, "Lot Line, Primary Front". A center line is half the
+   ;; right-of-way from the lot line.
+   :primary-front-selector           :address-street
+   :street-name-max-distance         150.0
    :treat-curved-street-as-tangent?  true
    :split-edge-at-abutting-changes?  true
    :abutting-split-min-segment-length 2.0
@@ -233,7 +275,7 @@
 ;; cached rows wrong. A change to the rule data makes a new key without it.
 ;; The key does not include boston-2026-thresholds, boston-2026-opts or the
 ;; schemas. Change analysis-version after a change to one of them too.
-(def analysis-version "15")
+(def analysis-version "1")
 
 (defn cache-hash
   [scope-config]
@@ -273,6 +315,7 @@
   [^:table ^{:type :dataset} rows
    ^{:type :dataset} parcels
    ^{:type :dataset} buildings
+   ^{:type :dataset} streets
    ^{:type :dataset} zoning
    ^{:type :dataset} impervious
    ^{:type :map} opts]
@@ -280,7 +323,7 @@
     (cg.parcel/prepare-parcel)
     (cg.parcel/preliminary-checks boston-parcel-schema)
     (cg.parcel/determine-effective-boundary {})
-    (cg.parcel/analyze-parcel parcels buildings opts)
+    (cg.parcel/analyze-parcel parcels buildings streets opts)
     (cg.zoning/get-primary-zoning-info zoning boston-zoning-schema)
     (cg.zoning/analyze-parcel-conformity {:parcel-schema boston-parcel-schema
                                          :rules boston-current-rules})
@@ -344,6 +387,7 @@
                        (await (ds/ensure-dataset (near buildings-spec around 50.0))))
         buildings     (layer/ensure-indexed
                        (await (layer/reproject-to analysis-crs buildings-raw {})))
+        streets       (await (streets-layer! (near streets-spec around 200.0)))
         ;; One impervious polygon of the city has 931,046 vertices, and a
         ;; phone tab cannot hold it. The fetch drops each of its holes and
         ;; parts that is more than 500 ft from the parcels.
@@ -363,7 +407,8 @@
         analyzed      (await (run/run-component
                               "analyze-parcels"
                               {:rows       parcels   :parcels    parcels
-                               :buildings  buildings :zoning     zoning-2249
+                               :buildings  buildings :streets    streets
+                               :zoning     zoning-2249
                                :impervious imp-2249
                                :opts       boston-2026-opts}
                               {:timeout-ms 5400000 :row-id-keys parcel-row-id-keys}))
@@ -394,6 +439,7 @@
         parcels       (layer/ensure-indexed (ds/->dataset rolled))
         buildings     (layer/ensure-indexed
                        (await (layer/reproject-to analysis-crs buildings-raw {})))
+        streets       (await (streets-layer! streets-spec))
         imp           (columns/keywordize-cols (await (ds/ensure-dataset impervious-spec)))
         imp-2249      (layer/ensure-indexed
                        (await (layer/reproject-to analysis-crs imp {:batch-size 4000})))
@@ -402,7 +448,8 @@
         analyzed      (await (run/run-component
                               "analyze-parcels"
                               {:rows       parcels    :parcels    parcels
-                               :buildings  buildings  :zoning     zoning-2249
+                               :buildings  buildings  :streets    streets
+                               :zoning     zoning-2249
                                :impervious imp-2249
                                :opts       boston-2026-opts}
                               {:timeout-ms 21600000 :row-id-keys parcel-row-id-keys}))
