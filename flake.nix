@@ -38,7 +38,7 @@
             # nodejs_26, not the default `nodejs` (currently the v24 LTS): node
             # 24.x has a libuv regression that aborts the process (uv__io_poll
             # kqueue EBADF) when a multi-worker pool whose workers did network I/O
-            # is torn down -- e.g. bb test:js tearing down the joint pool after
+            # is torn down -- e.g. bb test:cljs tearing down the joint pool after
             # the gdal handler's /vsicurl reads. v22 and v26 are clean; pin v26.
             # Matches the pin clj-proj's flake already carries for the same bug.
             nodejs_26

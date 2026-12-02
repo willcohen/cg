@@ -1241,7 +1241,7 @@
       :is-table-mode? is-table-mode?})))
 
 (defn create-flow
-  "Create a flow from `model` and `bindings`. The flow is not started."
+  "The flow is not started."
   [model bindings]
   ;; The flow needs the compute executor before model->flow reads it, because
   ;; a :workload :compute step such as transform-coords-step calls PROJ
@@ -1725,15 +1725,16 @@
 (defn eval-cg
   "Evaluate a CG code string in *cg-context* when it is bound, else in the
   default context (SCI on the JVM, squint on JS), and give the value of the
-  last form. A def stays visible in the next call. On JS the result gets no
-  clj->js conversion."
+  last form. On JS a def gives no value, so the value is that of the last
+  form that is not a def, or nil. A def stays visible in the next call. On
+  JS the result gets no clj->js conversion."
   [code-str]
   #?(:clj (eval-cg* (or *cg-context* (get-cg-context)) code-str)
      :cljs (eval-cg-cljs code-str)))
 
 (defn eval-cg-file
-  "Evaluate the CG file at `path` as eval-cg does, and give the value of its
-  last form (the value of the Var for a def)."
+  "Evaluate the CG file at `path` as eval-cg does, and give its value. On
+  the JVM a def at the end gives the value of its Var."
   [path]
   (let [content (util/read-file path)
         result (eval-cg (str "(do " content ")"))]

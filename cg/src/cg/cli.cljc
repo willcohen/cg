@@ -206,8 +206,7 @@
      #?(:clj
         (try
           ;; One trace file for the file: a fetch of the evaluation and the
-          ;; flow of the model write to it. cg-vscode tails only the first
-          ;; file that a run names.
+          ;; flow of the model write to it.
           (let [script (.getName (jio/file file))
                 {:keys [model result]}
                 (trace/call-with-file-writer

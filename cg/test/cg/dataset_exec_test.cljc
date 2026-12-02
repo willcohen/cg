@@ -6,7 +6,8 @@
 
 ;; The table-> path from a GeoJSON string to a reprojected dataset, on both
 ;; runtimes. The JVM expands transform-crs into three steps and cljs into one,
-;; and the shared assertions hold on both.
+;; and the shared assertions hold on both. The last tests run ds/concat and
+;; ds/filter-by-column from cg code.
 (ns cg.dataset-exec-test
   #?(:clj (:require [clojure.test :refer [deftest is]]
                     [clojure.string :as str]

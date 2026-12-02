@@ -61,8 +61,8 @@ node bin/cg.mjs run examples/simple.cg
 | Command | Result |
 |---------|--------|
 | `run <file> [--model NAME] [--timeout-ms N]` | Runs one model and prints its result. `--model` names the binding. The default timeout is 60000 ms. |
-| `show-model <file>` | Prints the name, the node count, the edge count and the operations of each model. |
-| `generate <file>` | Prints `.cg` source that it writes from the models of the file. |
+| `show-model <file> [--binding NAME]` | Prints the name, the node count, the edge count and the operations of each model. `--binding` prints the Flow Graph of the model NAME only. |
+| `generate <file> [--binding NAME] [--output FILE]` | Prints `.cg` source that it writes from the models of the file. `--binding` uses the model NAME only, and `--output` writes the source to FILE. |
 | `validate <file>` | Changes the code to models and back to code. The exit code is 0 for a match and 1 for a difference. |
 | `--help` | Prints the help text. |
 
@@ -111,7 +111,7 @@ npm install @wcohen/cg
 npx cg run node_modules/@wcohen/cg/examples/simple.cg
 ```
 
-`bin/cg.mjs` shows the setup that the bundle needs in Node.js. It starts wasmts and sets `globalThis.nodeFs` before it imports the bundle.
+`bin/cg.mjs` shows the setup that the bundle needs in Node.js. It starts wasmts and sets `globalThis.nodeFs` before it imports the bundle. The `run` command then starts the worker pool, because a reprojection step needs it.
 
 ## Modules
 

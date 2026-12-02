@@ -51,7 +51,7 @@ To run `boston.cg` in a browser, use a desktop browser, because one district nee
 - GraalVM CE 25 (a JDK 25) and the Clojure CLI
 - Node.js 26
 - Babashka (`bb`), which runs the tasks
-- clj-kondo and Maven
+- clj-kondo, and Python for the native module that `npm install` builds
 
 If you use direnv, make a file `.envrc` that contains the line `use flake`. Then run `direnv allow`. Git ignores `.envrc`.
 
@@ -77,10 +77,10 @@ Run each block from the repository root, in the development shell.
 
 ```bash
 (cd cg && bb npm:install)
-(cd cg-app && bb setup && bb vendor-deps)
+(cd cg-app && bb setup)
 ```
 
-The first line installs the npm packages of the library. The JVM code needs them too, because the JVM parser reads its grammar from `cg/node_modules`. The second line installs the npm packages of the web app and copies its browser runtime files. The procedures below need these packages.
+The first line installs the npm packages of the library. The JVM code needs them too, because the JVM parser reads its grammar from `cg/node_modules`. The second line installs the npm packages of the web app. The procedures below need these packages.
 
 ### Run an example on the JVM
 

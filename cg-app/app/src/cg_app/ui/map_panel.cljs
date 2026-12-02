@@ -62,9 +62,7 @@
         (.then (fn [result] (apply-projection! crs result)))
         (.catch (fn [e] (fail-projection! crs e))))))
 
-(defn- ProjStatus
-  "The projection status box: the engine start, a pending switch, or a failed one."
-  [^js props]
+(defn- ProjStatus [^js props]
   (let [st (.-st props)
         pending (:map-crs-pending st)
         err (:map-crs-error st)]

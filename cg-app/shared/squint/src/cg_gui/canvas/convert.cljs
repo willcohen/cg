@@ -1042,7 +1042,8 @@
 (defn- thread-line-edges
   "The thread line of a frame: source port, each step in order, result port.
    A line carries the output of the step that it leaves, so it takes the
-   :emits-level of that step."
+   :emits-level of that step. The line from the source port, and a line from
+   a step with no :emits-level, keep the mode color of the thread."
   [frame-id ids mode levels]
   (let [stops  (.concat #js [nil] ids #js [nil])
         levels (.concat #js [nil] levels)]

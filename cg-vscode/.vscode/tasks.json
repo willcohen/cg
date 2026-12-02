@@ -38,7 +38,7 @@
       "script": "bundle-webview",
       "group": "build",
       "label": "npm: bundle-webview",
-      "detail": "esbuild webview bundle (skip cljs)",
+      "detail": "copy the webview assets to dist/webview",
       "problemMatcher": []
     }
   ]

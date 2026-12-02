@@ -18,7 +18,7 @@ bb setup
 bb vendor-deps
 ```
 
-`bb setup` runs `npm install`. `bb vendor-deps` copies the browser runtime packages into `shared/ui/public/vendor/`, which the dev server serves as `/vendor/`. The task reads `node_modules` and `../cg/node_modules`.
+`bb setup` runs `npm install`. `bb vendor-deps` copies the browser runtime packages into `shared/ui/public/vendor/` for `bb build:app-static`. The task reads `node_modules` and `../cg/node_modules`.
 
 ## Dev server
 

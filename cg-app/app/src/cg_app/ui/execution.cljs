@@ -45,7 +45,8 @@
 
 (defn route-result!
   "Sends a JS backend result to the map, the results panel or the badge, by
-   its shape. \"rows\" goes nowhere, because the app has no dataset grid."
+   its shape. A \"collection\" goes nowhere, because the app has no dataset
+   grid."
   [mod r]
   (let [results (aget r "results")]
     (case (run-js/result-shape results)
@@ -90,9 +91,9 @@
                        (bus-post! #js {:type "cg/trace-event" :event evt}))))))
        (set! (.-onerror es)
              (fn [_]
-               ;; Only a break in the middle of a run arrives here: the
-               ;; sentinel handler closes the EventSource before the normal end
-               ;; of the stream.
+               ;; A failed connect and a break in the middle of a run arrive
+               ;; here: the sentinel handler closes the EventSource before the
+               ;; normal end of the stream.
                (let [msg "trace stream interrupted before the execution ended (backend gone?)"]
                  (bus-post! #js {:type "cg/run-error" :message msg})
                  (finish! reject (js/Error. msg)))))))))

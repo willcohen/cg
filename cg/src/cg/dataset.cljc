@@ -372,6 +372,7 @@
       layer URLs, sanitized URL/path tail otherwise."
      [url]
      (if-let [[_ svc n] (re-find #"/([^/]+)/(?:FeatureServer|MapServer)/(\d+)/?$" url)]
+       ;; A colon, as in host:port, names an NTFS stream.
        (str (cstr/replace svc #"[^A-Za-z0-9._-]+" "_") "-" n)
        (let [s (cstr/replace url #"[^A-Za-z0-9._-]+" "_")]
          (subs s (max 0 (- (count s) 60)))))))
@@ -766,7 +767,9 @@
 
 (defn group-by-column
   "Groups dataset rows by the values of a column. Returns a map of
-   {group-value -> sub-dataset}."
+   {group-value -> sub-dataset}. On JS the map is a plain object, so each
+   group value is its string: 3 is \"3\" and nil is \"null\". The JVM keeps
+   the values."
   [dataset col-name]
   #?(:clj (let [col-vals (vec (get dataset col-name))
                 indices-by-val (clojure.core/group-by (fn [i] (nth col-vals i)) (range (ds/row-count dataset)))]
@@ -782,7 +785,8 @@
 
 (defn partition-by
   "Groups dataset rows by the values of a column, for `aggregate`. Returns
-   {group-value -> sub-dataset}. `grouped?` identifies this shape at run time."
+   {group-value -> sub-dataset}, with the keys of group-by-column: strings on
+   JS. `grouped?` identifies this shape at run time."
   [dataset col-name]
   (group-by-column dataset col-name))
 
@@ -1026,8 +1030,10 @@
 #?(:clj
    (do
      (defn dataset->batches
-       "Splits a dataset into a vector of batches of at most :max-batch-size
-        rows (default 64000)."
+       "Splits a dataset into a vector of batches, in row order. A dataset of
+        at most :max-batch-size rows (default 64000) is one batch. hamf/pgroups
+        splits a larger one into groups that follow the thread count, so a batch
+        holds about :max-batch-size rows, and can hold more."
        ([ds] (dataset->batches ds {}))
        ([ds opts]
         (let [max-batch-size (get opts :max-batch-size 64000)
