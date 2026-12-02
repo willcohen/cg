@@ -1,0 +1,10 @@
+(ns test.near-user
+  "Fixture for load_module_test: a module that loads a module of its own
+   folder by its file name, and a module of the project root by its path."
+  (:require [cg.run :as run]))
+
+(run/load-module "near_dep.cg")
+(run/load-module "test/fixtures/modules/mod_expr_dep.cg")
+(clojure.core/require '[test.near-dep :as dep] '[test.mod-expr-dep :as root-dep])
+
+(def got [dep/y root-dep/x])

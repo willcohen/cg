@@ -266,6 +266,12 @@
   (after (run/load-module "test/fixtures/modules/mod_expr_user.cg")
          (fn [_] (is (= 7 (run/eval-cg "(require '[test.mod-expr-user :as u]) u/got"))))))
 
+;; A module names a module of its own folder by its file name. A path from
+;; the project root still names the same module.
+(deftest a-module-loads-a-module-of-its-folder
+  (after (run/load-module "test/fixtures/modules/near/near_user.cg")
+         (fn [_] (is (= [11 7] (vec (run/eval-cg "(require '[test.near-user :as u]) u/got")))))))
+
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (parser/init! nil)))
              (.then (fn [_] (run_tests_and_exit_BANG_ delete-temp-dirs! "cg.load-module-test")))))

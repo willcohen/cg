@@ -1,0 +1,4 @@
+(ns test.near-dep
+  "Fixture for load_module_test: the module next to near_user.cg.")
+
+(def y 11)

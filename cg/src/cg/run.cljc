@@ -1606,6 +1606,41 @@
   *script-file*)
 
 #?(:clj
+   (def ^:dynamic *module-dir*
+     "The folder of the module that load-module evaluates, or nil."
+     nil))
+
+;; The folders of the modules that run on the JS runtime, the innermost
+;; last. A module runs in an async function, therefore a binding cannot
+;; hold its folder.
+#?(:cljs (defonce ^:private module-dirs (atom [])))
+
+(defn- parent-dir
+  "The folder part of `path`, or nil when it has none."
+  [path]
+  (let [i (max (.lastIndexOf ^String path "/") (.lastIndexOf ^String path "\\"))]
+    (when (pos? i) (subs path 0 i))))
+
+(defn- normalize-path
+  "`path` with / between its parts, and with no . part and no dir/.. pair."
+  [path]
+  (str/join "/" (reduce (fn [acc s]
+                          (cond
+                            (= s ".") acc
+                            (and (= s "..") (seq acc) (not (contains? #{".." ""} (last acc))))
+                            (vec (butlast acc))
+                            :else (conj acc s)))
+                        []
+                        (str/split (str/replace path "\\" "/") #"/"))))
+
+(defn- near-path
+  "`path` in the folder `dir` of the module or the file that loads it, or
+   nil when `dir` is nil or `path` is absolute."
+  [dir path]
+  (when (and dir (not (re-find #"^(?:[A-Za-z]:)?[\\/]" path)))
+    (normalize-path (str dir "/" path))))
+
+#?(:clj
    (defn- arglist-params
      "The fixed params of an arglist, and its rest param (after &) or nil."
      [arglist]
@@ -1895,7 +1930,7 @@
   ([text opts]
    #?(:cljs (when (re-find op-marker text)
               (await (parser/init! opts))))
-   #?(:cljs (await (load-deps! text)))
+   #?(:cljs (await (load-deps! text (:file opts))))
    (let [file-ns #?(:clj (do (binding [*script-file* (or (:file opts) *script-file*)]
                                (eval-cg* (or *cg-context* (get-cg-context)) text {:def-events? true}))
                              (file-ns-prefix text))
@@ -1961,9 +1996,14 @@
 #?(:clj
    (defn load-module
      "Load the CG module at `path`, which must start with an (ns ...) form.
-      Gives {:ns-name :path :docstring :requires}. Skips an unchanged module."
+      A relative `path` names a file of the folder of the module or the
+      script file that loads it, when there is one, else a file of the
+      project root (the working folder). Gives {:ns-name :path :docstring
+      :requires}, with the path that it read. Skips an unchanged module."
      [path]
-     (let [content (module-text path)
+     (let [near    (near-path (or *module-dir* (some-> *script-file* parent-dir)) path)
+           path    (if (and near (util/file-exists? near)) near path)
+           content (module-text path)
            ns-info (parse-ns-form content)]
        (when-not ns-info
          (throw (ex-info (str "Module must start with (ns ...) form: " path)
@@ -1978,7 +2018,8 @@
          (when-not (= h (get-in @loaded-module-hashes [ctx path]))
            (swap! loaded-module-hashes assoc-in [ctx path] h)
            (try
-             (eval-cg content)
+             (binding [*module-dir* (parent-dir path)]
+               (eval-cg content))
              (catch Throwable e
                (swap! loaded-module-hashes update ctx dissoc path)
                (throw e)))))
@@ -2102,6 +2143,22 @@
                                   (util/read-file (module-file path)))))))
 
 #?(:cljs
+   (defn- ^:async read-near
+     "[path text] of the module `path` that a module or a file of the folder
+      `dir` loads: the module of `dir` when the reader gives it, else the
+      module `path` of the project root."
+     [dir path]
+     (let [near (near-path dir path)
+           text (await (if near
+                         (-> (js/Promise.resolve nil)
+                             (.then (fn [_] (read-module-text near)))
+                             (.catch (fn [_] nil)))
+                         (js/Promise.resolve nil)))]
+       (if (some? text)
+         [near text]
+         [path (await (read-module-text path))]))))
+
+#?(:cljs
    (defn- module-ns-name
      "The name of the ns form of the module source `text`, or nil. It skips
       metadata on the name, such as ^:no-doc."
@@ -2166,16 +2223,17 @@
       and of the modules that those load, with no run. A rung binds its args
       by the param names of its op when the module compiles, and the
       load-module calls of the module run only after the compile. `seen` is an
-      atom of the visited paths, which ends a cycle."
-     [text seen]
-     (doseq [path (load-module-paths text)]
-       (when-not (or (contains? @seen path) (get @module-loads path))
-         (swap! seen conj path)
-         (let [dep     (await (read-module-text path))
-               ns-name (module-ns-name dep)]
-           (when ns-name
-             (await (register-module-ops! dep ns-name))
-             (await (register-dep-ops! dep seen))))))))
+      atom of the visited paths, which ends a cycle. `dir` is the folder of
+      the module of `text` (see read-near)."
+     [text seen dir]
+     (doseq [p (load-module-paths text)]
+       (let [[path dep] (await (read-near dir p))]
+         (when-not (or (contains? @seen path) (get @module-loads path))
+           (swap! seen conj path)
+           (let [ns-name (module-ns-name dep)]
+             (when ns-name
+               (await (register-module-ops! dep ns-name))
+               (await (register-dep-ops! dep seen (parent-dir path))))))))))
 
 #?(:cljs
    (defn- ^:async load-module-text!
@@ -2189,14 +2247,17 @@
          ;; load-module compares the text, so that an edited module loads again.
          (swap! module-loads assoc path (assoc info :text text))
          (try
-           (await (register-dep-ops! text (atom #{path})))
+           (await (register-dep-ops! text (atom #{path}) (parent-dir path)))
            ;; The aliases first: the threading macros resolve them while
            ;; the module compiles.
            (let [aliases (alias-values! text)
                  _ (await (register-module-ops! text ns-name))
                  module-fn ((js* "(0, eval)") (module-js text (keys aliases)))]
              (set-globals! (eval-globals))
-             (await (.apply module-fn nil (vec (cons (module-namespace ns-name) (vals aliases))))))
+             (swap! module-dirs conj (parent-dir path))
+             (try
+               (await (.apply module-fn nil (vec (cons (module-namespace ns-name) (vals aliases)))))
+               (finally (swap! module-dirs (fn [ds] (vec (butlast ds)))))))
            (catch :default e
              (swap! module-loads dissoc path)
              (throw e)))
@@ -2207,10 +2268,12 @@
      "Load a .cg module (it must start with an (ns ...) form) on the JS runtime into
       its own namespace object. Resolves to {:ns-name :path}, at once when the path
       is loading or is loaded with the same text, as the JVM load-module skips an
-      unchanged module. Reads the file with the reader of set-module-reader!."
+      unchanged module. Reads the file with the reader of set-module-reader!. A
+      relative `path` names a module of the folder of the module that loads it
+      first, as on the JVM."
      [path]
-     (let [text (await (read-module-text path))
-           info (get @module-loads path)]
+     (let [[path text] (await (read-near (last @module-dirs) path))
+           info        (get @module-loads path)]
        (if (and info (= text (:text info)))
          (dissoc info :text)
          (await (load-module-text! path text))))))
@@ -2230,10 +2293,14 @@
 #?(:cljs
    (defn ^:async load-deps!
      "Load each module that `code` names in a (run/load-module \"x\") form, in
-      order. The host calls this before it evaluates `code`."
-     [code]
-     (doseq [path (load-module-paths code)]
-       (await (load-module path)))))
+      order. The host calls this before it evaluates `code`. A relative path
+      names a module of the folder of `file` first, when it is given."
+     [code & [file]]
+     (swap! module-dirs conj (some-> file parent-dir))
+     (try
+       (doseq [path (load-module-paths code)]
+         (await (load-module path)))
+       (finally (swap! module-dirs (fn [ds] (vec (butlast ds))))))))
 
 #?(:clj
    (defn reset-context!
