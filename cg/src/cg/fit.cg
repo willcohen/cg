@@ -278,13 +278,15 @@
              (fn [_] nil))]
       (when (and x (not (geo/empty? x)) (> (geo/area x) (tol opts :min-fill-area))) x))))
 
+;; The union can keep the line of a collapsed sliver, and a later overlay
+;; throws on that mixed collection.
 (defn- placed
   "{:w :d :s :area :rect :shape} of a rectangle `w` by `d` on `frame` from
    s, with the recess fill of `tmin`."
   [frame tmin zone s0 w d opts]
   (let [rect (grid/rect->polygon frame {:s s0 :t 0.0 :w w :h d})
         x    (recess-fill frame tmin zone s0 w opts)]
-    {:w w :d d :s s0 :area (+ (* w d) (area-of x)) :rect rect :shape (if x (geo/union rect x) rect)}))
+    {:w w :d d :s s0 :area (+ (* w d) (area-of x)) :rect rect :shape (if x (geo/polygonal (geo/union rect x)) rect)}))
 
 (defn open-area
   "The area of the largest rectangle of `open` minus `shape`, on a grid in
@@ -426,7 +428,7 @@
               wing  (grid/rect->polygon wf {:s (if at-end? (- len wl) 0.0) :t 0.0 :w wl :h wd})
               rect  (when rc (grid/rect->polygon rf {:s bs :t 0.0 :w bw :h bd}))
               x     (when rc (fill bs bw))
-              shape (geo/union (cond-> [wing] rect (conj rect) x (conj x)))]
+              shape (geo/polygonal (geo/union (cond-> [wing] rect (conj rect) x (conj x))))]
           {:face       face
            :rect-area  full
            :shape-area full

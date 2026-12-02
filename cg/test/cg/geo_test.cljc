@@ -390,6 +390,15 @@
     (is (close? 91.0 (geo/area (geo/polygonal-difference square-a sq))))
     (is (close? 32.0 (geo/area (geo/polygonal-difference bow sq))))))
 
+;; OverlayNG throws on a polygon and a line in one collection, on the raw
+;; and on the valid forms. The square of 6 covers 9 of square-a.
+(deftest polygonal-difference-takes-the-area-of-a-collection
+  (let [{:keys [square-a]} (fx)
+        sq (feature/polygon [[2 2] [8 2] [8 8] [2 8] [2 2]])
+        gc (collection [sq (feature/linestring [[8 2] [9 1]])])]
+    (is (close? 91.0 (geo/area (geo/polygonal-difference square-a gc))))
+    (is (close? 27.0 (geo/area (geo/polygonal-difference gc square-a))))))
+
 (deftest update-geometry-and-update-properties-apply-a-fn
   (let [{:keys [square-a]} (fx)]
     (is (< 100.0 (geo/area (feature/geometry (feature/update-geometry square-a #(geo/buffer % 1))))))

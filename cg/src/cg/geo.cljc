@@ -556,13 +556,15 @@
     (if (or (= kind "Polygon") (= kind "MultiPolygon")) g (buffer g 0.0))))
 
 ;; A ring that crosses or touches itself makes an overlay throw, and its
-;; valid form is the area that a reader of the ring means.
+;; valid form is the area that a reader of the ring means. OverlayNG throws
+;; on an input of mixed dimension, and its union can keep the line of a
+;; collapsed sliver next to the polygons.
 (defn polygonal-difference
-  "Return the area of `a` minus `b` (see polygonal). An overlay that throws
-   runs again on the valid forms of the two geometries (make-valid). nil
-   when that throws too."
+  "Return the area of `a` minus the area of `b` (see polygonal). An overlay
+   that throws runs again on the valid forms of the two geometries
+   (make-valid). nil when that throws too."
   [a b]
-  (let [diff (fn [x y] (some-> (difference x y) polygonal))]
+  (let [diff (fn [x y] (some-> (difference (polygonal x) (polygonal y)) polygonal))]
     (try (diff a b)
          (catch #?(:clj Exception :cljs :default) _
            (try (diff (make-valid a) (make-valid b))
