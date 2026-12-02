@@ -209,6 +209,21 @@
     (is (close? corner-direct corner-joined) "four cells give the area of the direct overlay")
     (is (close? 3600.0 corner-joined) "a lot inside the polygon is covered")))
 
+(deftest overlay-geometry-gives-the-covered-part-of-a-shape
+  (let [[covered none]
+        (ev "(require '[cg.geo :as geo])
+             (let [imp  (ds/add-spatial-index
+                         (ds/->dataset
+                          [{:geometry (f/polygon [[0 0] [5 0] [5 10] [0 10] [0 0]])}
+                           {:geometry (f/polygon [[4 0] [8 0] [8 4] [4 4] [4 0]])}]))
+                   cands (ds/index-candidates-fn imp :geometry)
+                   lot  (f/polygon [[0 0] [10 0] [10 10] [0 10] [0 0]])
+                   far  (f/polygon [[20 20] [30 20] [30 30] [20 30] [20 20]])]
+               [(geo/area (parcel/overlay-geometry lot cands))
+                (parcel/overlay-geometry far cands)])")]
+    (is (= 62.0 covered) "the union of the two pieces, with the overlap once")
+    (is (nil? none) "no polygon overlaps")))
+
 (deftest the-impervious-join-names-no-unit
   (let [out (ev "(let [imp (ds/add-spatial-index
                              (ds/->dataset

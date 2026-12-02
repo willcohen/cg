@@ -1575,6 +1575,28 @@
         {:counted  (filterv (fn [s] (not (:exempt? s))) tagged)
          :excluded (filterv (fn [s] (:exempt? s)) tagged)}))))
 
+(defn score-buildings
+  "{:building :clipped :area} of each building row of `buildings` whose
+   :geometry meets the lot `geom`: the row, its part on the lot, and the
+   area of that part."
+  [geom buildings]
+  (keep (fn [b]
+          (when-let [bg (:geometry b)]
+            (let [clipped (geo/intersection geom bg)]
+              (when (and clipped (not (geo/empty? clipped)))
+                {:building b :clipped clipped :area (geo/area clipped)}))))
+        buildings))
+
+(defn largest-building
+  "The building row of `scored` (see score-buildings) with the largest
+   area on the lot. A tie goes to the smaller first coordinate. nil when
+   `scored` is empty."
+  [scored]
+  (:building (max-by-stable :area
+                            (fn [s] (let [[x y] (first (geo/coordinates (:geometry (:building s))))]
+                                      [x y]))
+                            scored)))
+
 (defn ^:op analyze-parcel
   {:row-reads #{:geometry}
    :row-writes #{:parcel-id :edges :edge-method :street-edge-count :lot-edge-count
@@ -1595,21 +1617,8 @@
                            (ds/rows (ds/select-intersects buildings-ds geom)
                                     :as-maps))
         scored-buildings (when (seq parcel-buildings)
-                           (keep (fn [b]
-                                   (when-let [bg (:geometry b)]
-                                     (let [clipped (geo/intersection geom bg)]
-                                       (when (and clipped
-                                                  (not (geo/empty? clipped)))
-                                         {:building b
-                                          :area     (geo/area clipped)}))))
-                                 parcel-buildings))
-        main-building (when (seq scored-buildings)
-                        (:building
-                         (first (sort-by (fn [s]
-                                           (let [[x y] (first (geo/coordinates
-                                                               (:geometry (:building s))))]
-                                             [(- (:area s)) x y]))
-                                         scored-buildings))))
+                           (score-buildings geom parcel-buildings))
+        main-building (largest-building scored-buildings)
 
         edge-analysis (analyze-parcel-edges parcel-row parcels-ds
                                             (assoc opts :main-building main-building))
@@ -1852,29 +1861,37 @@
             (large-parts geom other id n))
       [(geo/intersection other geom)])))
 
+(defn overlay-geometry
+  "Give the part of `geom` that the polygons from `candidates-of` cover, or
+   nil when no polygon overlaps. `candidates-of` is an index-candidates-fn
+   closure over the overlay layer, in the CRS of `geom`. A topology error
+   throws."
+  [geom candidates-of]
+  ;; Clip each candidate to `geom` before the union. An intersection against
+  ;; one small parcel can use the envelope to remove work, and a union of two
+  ;; large polygons cannot.
+  (let [pieces (mapcat (fn [c]
+                         (let [pg (:prepared-geometry c)]
+                           (when (geo/intersects? pg geom)
+                             (overlay-pieces
+                              geom
+                              (geo/prepared-geometry-get-geometry pg)
+                              (:indexed-id c)))))
+                       (candidates-of geom))]
+    (when (seq pieces)
+      (:geometry (geo/union (mapv (fn [p] {:geometry p}) pieces))))))
+
 (defn overlay-area
   "Give the area of `geom` that the polygons from `candidates-of` cover, in
    the squared units of the CRS. The result is 0.0 when no polygon
-   overlaps, and nil on a topology error. `candidates-of` is an
-   index-candidates-fn closure over the overlay layer, in the CRS of
-   `geom`."
+   overlaps, and nil on a topology error. `candidates-of` is as in
+   overlay-geometry."
   [geom candidates-of]
   (util/try-catch
    (fn []
-     ;; Clip each candidate to `geom` before the union. An intersection
-     ;; against one small parcel can use the envelope to remove work, and a
-     ;; union of two large polygons cannot.
-     (let [pieces (mapcat (fn [c]
-                            (let [pg (:prepared-geometry c)]
-                              (when (geo/intersects? pg geom)
-                                (overlay-pieces
-                                 geom
-                                 (geo/prepared-geometry-get-geometry pg)
-                                 (:indexed-id c)))))
-                          (candidates-of geom))]
-       (if (seq pieces)
-         (geo/area (:geometry (geo/union (mapv (fn [p] {:geometry p}) pieces))))
-         0.0)))
+     (if-let [g (overlay-geometry geom candidates-of)]
+       (geo/area g)
+       0.0))
    (fn [_] nil)))
 
 ;; This op runs in the per-row chain, because the flow partitions that chain

@@ -84,8 +84,11 @@
                              (:building-coverage-excluded-area m)]))]
           "))
 
+(defn- ev-value [expr]
+  (run/eval-cg (str scene expr ")")))
+
 (defn- ev [expr]
-  (vec (run/eval-cg (str scene expr ")"))))
+  (vec (ev-value expr)))
 
 (deftest a-small-dwelling-lot-excludes-each-shed
   (testing "1 unit: the two sheds are at most 200, and the garage is not"
@@ -178,6 +181,16 @@
                                      :building-coverage-excluded-area 300.0}})]
                 [(:building-coverage-excluded-count flat)
                  (:building-coverage-excluded-area flat)])"))))
+
+;; Building a is 40 by 40, and 10 by 40 of it is on the lot. Building b is
+;; 20 by 20, and all of it is on the lot.
+(deftest the-main-building-has-the-largest-area-on-the-lot
+  (is (= ["b" 400.0]
+         (ev-value "(let [scored (parcel/score-buildings lot
+                                                         [{:id \"a\" :geometry (rect 40 50 40 40)}
+                                                          {:id \"b\" :geometry (rect 10 10 20 20)}])]
+                      [(:id (parcel/largest-building scored))
+                       (reduce max (map :area scored))])"))))
 
 #?(:cljs (-> (init_wasmts_BANG_)
              (.then (fn [_] (ds/init-arquero!)))
